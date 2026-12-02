@@ -24,6 +24,25 @@ pays no indirect call. `Flow::next` returns to command dispatch; `Flow::error` e
 
 A model with its own serving derives from both classes in its own folder; see `src/models/qwen4exp/serve/`.
 
+Qwen4Exp's `expert tiers` and `resident RAM` totals include startup validation. The companion `expert source accounting`
+line splits the source counters at runtime construction, after successful load validation. Its fixed `before runtime
+construction` baseline includes validation; `since runtime construction` includes initialization, commands, prefill,
+decode and tier maintenance across requests. This boundary is not the start of the serving loop. Neither bucket
+identifies image prefill on its own.
+
+RAM counts, post-complement mapped lookup counts and file-source MB are approximate, independently loaded relaxed
+atomic snapshots, not a coherent set. Mapped lookups count successful mapped `blob()` lookups only after complement
+planning. File-source MB also includes earlier mapped lookups and `copy_blob()` file copies: it does not describe the
+bytes of just the counted lookups. Without complement planning, the lookup count can remain zero while MB increases.
+Direct load-plan reads, read-ahead and `equals_file()` are excluded. These logical counters do not measure physical
+SSD reads. If any sampled counter is below its construction baseline, the companion interval is unavailable
+(`counter decrease/reset`), rather than a negative or wrapped delta. A reset that has already caught up to the baseline
+cannot be detected by these snapshots. Reporting does not reset counters or move the baseline; cumulative logs are unchanged.
+
+Startup verification compares a GPU slot readback with source bytes; when the RAM complement omits that GPU-held
+expert, the comparison uses the file mapping. This access does not imply that inference spilled the expert to disk.
+The comparison and expert placement remain unchanged.
+
 The protocol text and error paths are shared contracts with the Python server and the benchmark client. A structural
 change preserves those contracts and is checked against a frozen engine with fixed expert placement, including batch
 slots, cancellation and conversation restoration.

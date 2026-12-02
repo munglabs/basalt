@@ -30,6 +30,7 @@ void QfnRuntime::save_profile(const char* why) {
 // dropped; the adaptive tier's settings apply to the requests that follow.  Only slots whose expert differs
 // are copied, in rounds of as many as the RAM copy has free places for.
 bool QfnRuntime::probe_adapt(const std::string& cmd, std::string& e) {
+    basalt::core::ExpertFileTraceScope expert_file_trace("serve/tier_profile/QfnRuntime::probe_adapt");
     const auto t0 = Clock::now();
     if (drive.d.usage.empty() || !adapt_fast || host_res.empty()) {
         e = "PROBE adapt: needs the adaptive tier on the main card (--adapt-every and --adapt-swaps above 0, "

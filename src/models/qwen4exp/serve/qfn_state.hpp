@@ -206,7 +206,9 @@ private:
 class QfnRuntime final : public Runtime, private Context {
 public:
     explicit QfnRuntime(Context& context)
-        : Runtime(context.o, context.model_file, context.err, context.n_vocab, context.grammar_vocab), Context(context) {}
+        : Runtime(context.o, context.model_file, context.err, context.n_vocab, context.grammar_vocab), Context(context),
+          source_ram_before_runtime(context.src.ram_reads()), source_files_before_runtime(context.src.file_reads()),
+          source_bytes_before_runtime(context.src.file_read_bytes()) {}
     ~QfnRuntime() override;
     int init_before_input() override;
     int init_after_input() override;
@@ -240,6 +242,11 @@ private:
     using Context::n_vocab;
     using Context::grammar_vocab;
     friend class Request;
+    // Approximate, independently sampled baselines at runtime construction, after load validation.
+    const int64_t source_ram_before_runtime;
+    const int64_t source_files_before_runtime;
+    const uint64_t source_bytes_before_runtime;
+    void report_source_counts(int64_t req_hits) const;
     basalt::prefill::Prefill sp{};
     void* borrow{};
     uint64_t borrow_bytes{};
@@ -388,6 +395,7 @@ private:
     std::optional<basalt::spec::SuffixDrafter> sfx;
     std::optional<basalt::spec::DraftPolicy> policy;
     bool mrope_identity{};
+    bool split_mrope_ready{};   // every temporary stage has the current request's complete positions
     std::vector<float> img_rows{};
     std::vector<const float*> row_ptr{};
     std::vector<std::pair<int32_t, int32_t>> vram_evicted{};   // (residency index, slot) the shrinks took

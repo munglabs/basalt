@@ -16,6 +16,7 @@ namespace basalt::models::qwen4exp::serve {
 // `ENC OK <n> <nx> <ny> <ms>`; for a video one line, `ENC OK <groups> <nx> <ny> <ms> <time,time,...>`, and its file
 // holds one record per group; or a single `ENC ERR <message>`.
 void QfnRuntime::enc_command(const std::string& cmd) {
+    basalt::core::ExpertFileTraceScope expert_file_trace("models/qwen4exp/serve/vision/QfnRuntime::enc_command");
     auto reply_err = [&](const std::string& m, bool logged = false) {
         if (!logged) basalt::log::warn("basalt serve", "image encoder: refused: %s", m.c_str());
         std::printf("ENC ERR %s\n", m.c_str());
@@ -27,6 +28,10 @@ void QfnRuntime::enc_command(const std::string& cmd) {
         reply_err("the in-engine image encoder needs one GPU's expert cache with a prompt lend region");
         return;
     }
+    // Encoding and temporary prompt stages use independent loans, serialized by the serving loop.
+    // A failed prompt must settle its peer loans before an encoder can touch the expert caches.
+    for (const auto& st : pstages)
+        if (!st->lent.empty()) { reply_err("a peer prompt's loan is still out"); return; }
     std::vector<std::string> words;
     if (!video) {
         size_t pos = 3;

@@ -58,6 +58,7 @@ void QfnRuntime::kv_ceiling_note() {
 // slots a loan still out holds (the prompt path's buffers, no expert), so their experts are copied from RAM.
 bool QfnRuntime::move_routed_below(int64_t first, const char* why, std::string& e,
                                 const std::vector<serve_loans::LentEntry>* lent_out) {
+    basalt::core::ExpertFileTraceScope expert_file_trace("serve/kv/QfnRuntime::move_routed_below");
 
     if (drive.d.usage.empty() || srcp != &src || !src.complement_ready() || multi_gpu || first <= 0 ||
         first >= xcache.slots())
@@ -130,6 +131,7 @@ bool QfnRuntime::kv_drain(std::string& e) {
 // back: each with the expert it held, or (when that one is resident again, or has no RAM copy any more) the
 // layer's most-routed expert that no GPU holds and RAM does
 bool QfnRuntime::cache_regrow(std::string& e) {
+    basalt::core::ExpertFileTraceScope expert_file_trace("serve/kv/QfnRuntime::cache_regrow");
     if (!xcache.segmented() || xcache.mapped_bytes() >= xcache.full_bytes()) return true;
     size_t free_b = 0, total_b = 0;
     basalt::core::gpu_mem_info(&free_b, &total_b);

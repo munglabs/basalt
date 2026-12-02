@@ -109,18 +109,7 @@ void QfnRequest::report_request(const DoneCounts& dc) {
         basalt::log::info("basalt serve", "adaptive swaps: %lld into the VRAM tier this request, %lld deferred "
                           "(no free RAM place)", (long long) (runtime_.xq_swapped - swapped0),
                           (long long) (runtime_.xq_noplace - noplace0));
-    // the resident RAM mode, cumulative: experts read from the experts section since the copy was made (what the plain
-    // mmap mode reads through the OS file cache, from the SSD when the RAM could not keep it)
-    if (runtime_.src.complement_ready())
-        basalt::log::info("basalt serve", "resident RAM: %.2f GiB of experts in RAM, %lld exchanged with the "
-                             "VRAM tier, %lld blob reads from the file",
-                     (double) runtime_.src.resident_bytes() / 1073741824.0, (long long) runtime_.src.exchanges(),
-                     (long long) runtime_.src.file_reads());
-    // the tiers, cumulative - GPU cache hits (the decode lookups above), RAM copy, files (SSD / OS cache)
-    if (runtime_.srcp == &runtime_.src)
-        basalt::log::info("basalt serve", "expert tiers: GPU %lld hits this request; since the start RAM %lld blobs, files %lld blobs "
-                             "%.1f MB read", (long long) req_hits, (long long) runtime_.src.ram_reads(),
-                     (long long) runtime_.src.file_reads(), (double) runtime_.src.file_read_bytes() / 1e6);
+    runtime_.report_source_counts(req_hits);
     if (runtime_.g.n_qsa_layers() > 0 && runtime_.ss.qsa_states[runtime_.ss.qsa_primary()].kv_mode == 1) {
         // KV streaming, cumulative over the process: blocks the selections named vs blocks read from RAM
         // (this device's owned ordinals; a split's other stages hold theirs)
@@ -139,6 +128,39 @@ void QfnRequest::report_request(const DoneCounts& dc) {
     if (sfx_windows > 0)
         basalt::log::info("basalt serve", "suffix drafts: %lld windows, %lld of %lld drafts accepted",
                      (long long) sfx_windows, (long long) sfx_ok, (long long) sfx_drafts);
+}
+
+void QfnRuntime::report_source_counts(int64_t req_hits) const {
+    // the resident RAM mode, cumulative: experts read from the experts section since the copy was made (what the plain
+    // mmap mode reads through the OS file cache, from the SSD when the RAM could not keep it)
+    if (src.complement_ready())
+        basalt::log::info("basalt serve", "resident RAM: %.2f GiB of experts in RAM, %lld exchanged with the "
+                             "VRAM tier, %lld blob reads from the file",
+                     (double) src.resident_bytes() / 1073741824.0, (long long) src.exchanges(),
+                     (long long) src.file_reads());
+    // the tiers, cumulative - GPU cache hits (the decode lookups above), RAM copy, files (SSD / OS cache)
+    if (srcp == &src) {
+        basalt::log::info("basalt serve", "expert tiers: GPU %lld hits this request; since the start RAM %lld blobs, files %lld blobs "
+                             "%.1f MB read", (long long) req_hits, (long long) src.ram_reads(),
+                     (long long) src.file_reads(), (double) src.file_read_bytes() / 1e6);
+        // Independent relaxed loads do not form a coherent snapshot.
+        const int64_t ram = src.ram_reads(), files = src.file_reads();
+        const uint64_t bytes = src.file_read_bytes();
+        char since[256];
+        if (ram < source_ram_before_runtime || files < source_files_before_runtime || bytes < source_bytes_before_runtime)
+            std::snprintf(since, sizeof since, "unavailable (counter decrease/reset)");
+        else
+            std::snprintf(since, sizeof since, "RAM %lld blobs, post-complement mapped lookups %lld, file-source %.1f MB",
+                          (long long) (ram - source_ram_before_runtime), (long long) (files - source_files_before_runtime),
+                          (double) (bytes - source_bytes_before_runtime) / 1e6);
+        basalt::log::info("basalt serve", "expert source accounting: approximate independent counter snapshots; "
+                         "before runtime construction (includes startup validation) RAM %lld blobs, "
+                         "post-complement mapped lookups %lld, file-source %.1f MB; since runtime construction %s; "
+                         "file-source MB includes pre-planning mapped lookups and file copies; "
+                         "logical accesses, not physical disk I/O or per-request counts",
+                         (long long) source_ram_before_runtime, (long long) source_files_before_runtime,
+                         (double) source_bytes_before_runtime / 1e6, since);
+    }
 }
 
 }  // namespace basalt::models::qwen4exp::serve

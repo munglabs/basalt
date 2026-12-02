@@ -134,6 +134,7 @@ struct Stager {
         size_t done = 0;
         while (done < jb.bytes) {
             // One chunk per call, so a count short of the rest is normal and this loop picks up where it stopped.
+            core::trace_expert_file_read("prefill/stager", jb.fd, jb.off + done, jb.bytes - done);
             const int64_t n = basalt::platform::pread(jb.fd, dst + done, jb.bytes - done, jb.off + done);
             if (n < 0 && errno == EINTR) continue;
             if (n <= 0) return false;

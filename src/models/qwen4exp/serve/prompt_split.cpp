@@ -3,8 +3,36 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_request.hpp"
+#include "prompt_split_policy.hpp"
 
 namespace basalt::models::qwen4exp::serve {
+
+bool QfnRequest::split_backed(int64_t end, int64_t chunk, int stages, const std::vector<int>& cuts) {
+    // Layer-split participants have different caches behind host_res. Keep the safe
+    // fallback if that layout ever shares this tier-split path.
+    if (runtime_.srcp == nullptr || runtime_.pf_parts.size() > 1) return false;
+    int64_t first = runtime_.xcache.slots();
+    if (!runtime_.pf_parts.empty()) {
+        const auto& p = runtime_.pf_parts[0];
+        if (p.first >= 0)
+            first = std::max<int64_t>(p.first, p.cache->slots() - runtime_.part_slots(p, chunk));
+    }
+    std::vector<SplitExpertStage> peers;
+    for (int k = 1; k < stages; ++k) {
+        auto& st = *runtime_.pstages[(size_t) (stages - 1 - k)];
+        const auto& pc = st.tier->cache();
+        const int64_t l0 = cuts[(size_t) k - 1];
+        const int64_t l1 = k + 1 < stages ? cuts[(size_t) k] : runtime_.g.n_layers;
+        const basalt::core::OnDevice on(st.dev);
+        uint8_t *w = nullptr, *s = nullptr, *b = nullptr;
+        if (!runtime_.split_region(st, end + 64, chunk, l0, l1, w, s, b)) return false;
+        const auto* base = pc.device_slot(0);
+        const int64_t peer_first = pc.slots() - serve_loans::cache_slots_for(pc, (uint64_t) (base + pc.bytes() - b));
+        peers.push_back({&st.tier->residency(), peer_first});
+    }
+    return split_experts_backed(runtime_.g.n_layers, runtime_.g.n_expert, runtime_.host_res, first, peers,
+                               [&](int64_t l, int64_t ex) { return runtime_.srcp->resident_blob(l, ex) != nullptr; });
+}
 
 QfnRequest::SplitPlan QfnRequest::split_plan(int64_t a0, int64_t b0, const char* no_split) {
     SplitPlan plan;
@@ -14,7 +42,7 @@ QfnRequest::SplitPlan QfnRequest::split_plan(int64_t a0, int64_t b0, const char*
         basalt::log::info("basalt serve", "prompt split: %lld tokens read on CUDA0 (%s)", (long long) (b0 - a0),
                           why.c_str());
     };
-    const char* skip = no_split != nullptr ? no_split : runtime_.batch_on() ? "slots are decoding" : !runtime_.req_imgs.empty() ? "the prompt has images" : nullptr;
+    const char* skip = no_split != nullptr ? no_split : runtime_.batch_on() ? "slots are decoding" : nullptr;
     if (skip != nullptr) {
         if (b0 - a0 > runtime_.read_cap()) decline(skip);
         return plan;
@@ -26,6 +54,17 @@ QfnRequest::SplitPlan QfnRequest::split_plan(int64_t a0, int64_t b0, const char*
         decline("chunks of " + std::to_string(pr.chunk) + " tokens, above the stages' " +
                 std::to_string(runtime_.split_chunk_max));
         return plan;
+    }
+    if (!runtime_.req_imgs.empty()) {
+        if (!runtime_.split_mrope_ready) {
+            decline("the peer image positions are not ready");
+            return plan;
+        }
+        for (const auto& st : runtime_.pstages)
+            if (st->mrope == nullptr || b0 < 0 || b0 > st->mrope_cells - 64) {
+                decline("the peer image position table is too short");
+                return plan;
+            }
     }
     std::vector<int> cuts = runtime_.split_cuts;
     const int stages = runtime_.split_stages;
@@ -44,6 +83,10 @@ QfnRequest::SplitPlan QfnRequest::split_plan(int64_t a0, int64_t b0, const char*
                               (long long) (b0 - a0), st.dev);
             return plan;
         }
+    }
+    if (!runtime_.req_imgs.empty() && !split_backed(b0, pr.chunk, stages, cuts)) {
+        decline("the split's expert sources do not all have RAM copies");
+        return plan;
     }
     basalt::log::info("basalt serve", "prompt split: %lld tokens read across, %s", (long long) (b0 - a0),
                       runtime_.split_layers_text(stages, cuts).c_str());
@@ -89,16 +132,37 @@ bool QfnRequest::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool&
         if (st->tier_at == 0) runtime_.peer_landing = false;
         else runtime_.xlanding[st->tier_at - 1] = 0;
     }
+    // Main's loan and pending peer swaps may change the required sources. From
+    // here through give-back no verify window or adaptive placement runs.
+    if (!runtime_.req_imgs.empty() &&
+        (!runtime_.split_mrope_ready || !split_backed(b0, chunk, plan.stages, plan.cuts))) {
+        e = "prompt split: the image positions or expert backing changed";
+        return false;
+    }
     auto give_back_now = [&](PromptStage& st) {
         std::string ge;
         const basalt::core::OnDevice on(st.dev);
-        (void) cudaDeviceSynchronize();
-        (void) cudaGetLastError();
-        (void) (st.tier->give_back(st.lent, ge) && st.tier->give_back_wait(st.lent, ge));
+        const bool in_done = st.state_in.wait(ge);
+        const bool back_done = st.state_back.wait(ge);
+        bool main_quiet = false;
+        {
+            const basalt::core::OnDevice on0(0);
+            main_quiet = cudaDeviceSynchronize() == cudaSuccess;
+        }
+        const bool quiet = cudaDeviceSynchronize() == cudaSuccess;
+        const bool returned = in_done && back_done && main_quiet && quiet &&
+                              st.tier->give_back(st.lent, ge) && st.tier->give_back_wait(st.lent, ge);
+        if (!returned) {
+            // An unsettled copy/loan cannot fall back or be admitted to another prompt.
+            ran = true;
+            batch_fatal = true;
+            runtime_.split_ready = false;
+            if (e.empty()) e = ge.empty() ? "prompt split: settling the stage failed" : ge;
+        }
+        return returned;
     };
-    auto give_back_all = [&]() {
-        for (PromptStage* st : run) give_back_now(*st);
-    };
+    size_t started = 0;
+    auto give_back_all = [&]() { return split_settle_started(run, started, give_back_now); };
     for (PromptStage* stp : run) {
         PromptStage& st = *stp;
         const basalt::core::OnDevice on(st.dev);
@@ -116,6 +180,7 @@ bool QfnRequest::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool&
             give_back_all();
             return false;
         }
+        ++started;
         if (st.tier_at == 0) runtime_.peer_due_lent(st.lent);
         st.buf = base + (pc.slot_offsets() ? (size_t) pc.slot_offsets()[first]
                                            : (size_t) first * basalt::kernels::cpu::expert_layout().max_blob);
@@ -145,7 +210,10 @@ bool QfnRequest::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool&
                                                       return st->state_in.copy(d, sr, nb, e);
                                                   }, e);
         }
-        for (PromptStage* st : run) ok = ok && st->state_in.wait(e);
+        for (PromptStage* st : run) {
+            const bool landed = st->state_in.wait(e);
+            ok = landed && ok;
+        }
         if (!ok) {
             if (e.empty()) e = "prompt split: a stage's state from the main session";
             give_back_all();
@@ -280,7 +348,10 @@ bool QfnRequest::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool&
                                                         [&](void* d, const void* sr, uint64_t nb) {
                                                             return st->state_back.copy(d, sr, nb, ce);
                                                         }, ce);
-        for (PromptStage* st : run) ok = ok && st->state_back.wait(ce);
+        for (PromptStage* st : run) {
+            const bool landed = st->state_back.wait(ce);
+            ok = landed && ok;
+        }
         if (!ok) {
             if (ce.empty()) ce = "prompt split: a stage's state back to the main session";
             return false;
@@ -421,8 +492,10 @@ bool QfnRequest::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool&
         for (PromptStage* st : run) {
             const basalt::core::OnDevice on(st->dev);
             std::string ge;
-            if (!st->lent.empty() && !(ok && issued && st->tier->give_back_wait(st->lent, ge)))
-                give_back_now(*st);   // stopped early: nothing of the stage may still write the slots
+            if (!st->lent.empty() && !(ok && issued && st->tier->give_back_wait(st->lent, ge))) {
+                const bool returned = give_back_now(*st);   // stopped early: all writers finish before refill
+                ok = returned && ok;
+            }
         }
     }
     runtime_.split_hist.clear();

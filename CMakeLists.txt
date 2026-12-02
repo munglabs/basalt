@@ -1133,6 +1133,11 @@ if(BUILD_TESTING)
   add_executable(mrope_positions_test tests/vision/mrope_positions_test.cpp)
   target_link_libraries(mrope_positions_test PRIVATE vision_core warnings)
   basalt_cpu_test(NAME mrope_positions_test COMMAND mrope_positions_test)
+
+  add_executable(qfn_prompt_split_policy_test tests/models/qwen4exp/prompt_split_policy_test.cpp)
+  target_include_directories(qfn_prompt_split_policy_test PRIVATE src)
+  target_link_libraries(qfn_prompt_split_policy_test PRIVATE warnings)
+  basalt_cpu_test(NAME qfn_prompt_split_policy_test COMMAND qfn_prompt_split_policy_test)
   # the hand-declared FFmpeg ABI against FFmpeg's own headers, where this machine has them (nothing is linked)
   find_path(BASALT_FFMPEG_HEADERS libavformat/avformat.h)
   if(BASALT_FFMPEG_HEADERS)
@@ -1307,6 +1312,18 @@ basalt_embed_manifest(community_row_test)
 basalt_cpu_test(NAME community_row_test COMMAND community_row_test)
 set_tests_properties(community_row_test PROPERTIES TIMEOUT 60)
 if(Python3_Interpreter_FOUND)
+  set(_expert_trace_compiler_args --cxx "${CMAKE_CXX_COMPILER}")
+  if(CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
+    list(APPEND _expert_trace_compiler_args --msvc)
+  endif()
+  basalt_cpu_test(NAME expert_file_fallback_test
+                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/core/expert_file_fallback_test.py
+                          ${_expert_trace_compiler_args})
+  set_tests_properties(expert_file_fallback_test PROPERTIES TIMEOUT 60)
+  basalt_cpu_test(NAME qwen4exp_source_accounting_test
+                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/models/qwen4exp/source_accounting_test.py
+                          ${_expert_trace_compiler_args})
+  set_tests_properties(qwen4exp_source_accounting_test PROPERTIES TIMEOUT 60)
   if(BASALT_MODEL_QWEN4EXP)
   basalt_gpu_test(NAME generate_prompt_test
                   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/generate_prompt_test.py

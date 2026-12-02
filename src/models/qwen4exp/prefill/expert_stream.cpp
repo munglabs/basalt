@@ -32,6 +32,7 @@ const uint8_t* Prefill::Run::Chunk::Experts::Group::other_card(int32_t e) {
 
 // Stage ahead: the copy stream moves blobs host -> device while the compute stream works.
 bool Prefill::Run::Chunk::Experts::Group::start_staging() {
+    basalt::core::ExpertFileTraceScope expert_file_trace("prefill/expert_stream/start_staging");
     stage_of.assign(order.size(), -1);
     // the unpinned ones are copied to pinned buffers by the stager's threads, in this order
     job_of.assign(order.size(), -1);
@@ -54,6 +55,7 @@ bool Prefill::Run::Chunk::Experts::Group::start_staging() {
 }
 
 bool Prefill::Run::Chunk::Experts::Group::stage_one(size_t j) {
+    basalt::core::ExpertFileTraceScope expert_file_trace("prefill/expert_stream/stage_one");
     const int32_t e = order[j];
     const bool resident = m.host_res && m.cache && m.host_res[(size_t) l * m.g->n_expert + e] >= 0;
     if (resident) return true;

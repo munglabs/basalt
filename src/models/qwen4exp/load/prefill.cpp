@@ -4,6 +4,7 @@
 namespace basalt::models::qwen4exp::generate {
 
 int prefill(Context& context) {
+    basalt::core::ExpertFileTraceScope expert_file_trace("models/qwen4exp/load/prefill/prefill");
     auto& o = *context.o;
     auto& multi_gpu = *context.multi_gpu;
     auto& err = *context.err;

@@ -1,5 +1,6 @@
 // src/core/loader.cpp - see loader.hpp.
 #include "basalt/core/loader.hpp"
+#include "basalt/core/expert_file_trace.hpp"
 
 #include "basalt/core/load_progress.hpp"
 #include "basalt/kernels/f16_bits.hpp"
@@ -450,6 +451,7 @@ const uint8_t* read_staged(const FileHandle& f, uint8_t* buf, uint64_t pos, uint
         const uint64_t a0 = pos - pos % kAlign, a1 = round_up(pos + n), need = pos + n - a0;
         uint64_t got = 0;
         while (got < need) {
+            trace_expert_file_read("loader/staged", f.direct, a0 + got, a1 - a0 - got);
             const int64_t r = platform::pread(f.direct, buf + got, (size_t) (a1 - a0 - got), a0 + got);
             if (r < 0 && errno == EINTR) continue;
             if (r <= 0) break;
@@ -457,7 +459,9 @@ const uint8_t* read_staged(const FileHandle& f, uint8_t* buf, uint64_t pos, uint
         }
         if (got >= need) return buf + (pos - a0);
     }
-    if (f.buffered >= 0 && platform::pread_all(f.buffered, buf, n, pos)) {
+    if (f.buffered >= 0) {
+        trace_expert_file_read("loader/staged-buffered", f.buffered, pos, n);
+        if (!platform::pread_all(f.buffered, buf, n, pos)) return nullptr;
         buffered.fetch_add(n);
         return buf;
     }
@@ -469,6 +473,7 @@ bool read_direct(const FileHandle& f, uint8_t* dst, uint64_t pos, uint64_t n, st
     uint64_t done = 0;
     if (f.direct >= 0) {
         while (done < n) {
+            trace_expert_file_read("loader/direct", f.direct, pos + done, n - done);
             const int64_t r = platform::pread(f.direct, dst + done, (size_t) (n - done), pos + done);
             if (r < 0 && errno == EINTR) continue;
             if (r <= 0 || ((uint64_t) r % kAlign != 0 && done + (uint64_t) r < n)) break;
@@ -476,7 +481,9 @@ bool read_direct(const FileHandle& f, uint8_t* dst, uint64_t pos, uint64_t n, st
         }
     }
     if (done >= n) return true;
-    if (f.buffered >= 0 && platform::pread_all(f.buffered, dst + done, n - done, pos + done)) {
+    if (f.buffered >= 0) {
+        trace_expert_file_read("loader/direct-buffered", f.buffered, pos + done, n - done);
+        if (!platform::pread_all(f.buffered, dst + done, n - done, pos + done)) return false;
         buffered.fetch_add(n - done);
         return true;
     }

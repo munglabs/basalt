@@ -19,6 +19,7 @@ struct MediaGrid {
 /// Fills `pos` (`cells` x 3: t, h, w) for the first `n` tokens of `ids` and the `cells - n` positions after them, and
 /// `runs` with each grid's first cell. Every run of the ids in `pads` takes the next of `grids`, in order. Returns ""
 /// or what does not match (a run shorter than its grid, more runs than grids or fewer, a prompt ending in a run).
+/// Rejects invalid capacity/grids before writing; each grid consumes only one pad type.
 std::string mrope_positions(const int64_t* ids, int64_t n, const std::vector<int64_t>& pads, const std::vector<MediaGrid>& grids,
                             int64_t cells, int32_t* pos, std::vector<int64_t>& runs);
 

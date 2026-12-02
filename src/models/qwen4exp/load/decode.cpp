@@ -184,6 +184,7 @@ int decode(Context& context) {
                 return false;
             }
             for (const Swap& s : swaps) {
+                basalt::core::ExpertFileTraceScope expert_file_trace("load/decode/adaptive-refill");
                 const size_t in = (size_t) s.layer * g.n_expert + s.in, out = (size_t) s.layer * g.n_expert + s.out;
                 const int32_t slot = host_res[out];
                 const uint8_t* b = srcp->blob(s.layer, s.in);
