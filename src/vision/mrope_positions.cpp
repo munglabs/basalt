@@ -26,6 +26,10 @@ std::string mrope_positions(const int64_t* ids, int64_t n, const std::vector<int
         if (!is_pad(ids[i])) { put(i, p, p, p); ++p; ++i; continue; }
         if (k >= grids.size()) return "the prompt has more images than the embeddings file";
         const MediaGrid& m = grids[k++];
+        if (m.rows <= 0 || m.nx <= 0 || m.ny <= 0)
+            return "image " + std::to_string(k) + " has an invalid grid";
+        if (m.rows > n - i)
+            return "image " + std::to_string(k) + " has " + std::to_string((long long) m.rows) + " rows but fewer pad tokens";
         for (int64_t j = 0; j < m.rows; ++j)
             if (j >= n - i || ids[i + j] != ids[i])
                 return "image " + std::to_string(k) + " has " + std::to_string((long long) m.rows) + " rows but fewer pad tokens";

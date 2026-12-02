@@ -134,6 +134,7 @@ int prompt_split(Context& context) {
     auto& kMaxAutoChunk = *context.kMaxAutoChunk;
     auto& open_peer = context.open_peer;
     auto& pstages = *context.pstages;
+    auto& main_link_gbps = *context.main_link_gbps;
 
     // the split reads the experts its cards lack from the RAM copy: without one it is off
     if (split_want && !src.complement_ready()) {
@@ -226,14 +227,41 @@ int prompt_split(Context& context) {
             basalt::core::log_prompt_split_off("basalt generate", "a " + std::to_string((long long) o.max_context) +
                                                                       "-token context is too short for it");
         } else {
-            const std::vector<int>& first = peers.peer_placement().stage_first;
+            std::vector<int> first = peers.peer_placement().stage_first;
             const size_t n = first.size();
-            split_cuts.assign(first.begin() + 1, first.end());
-            split_tuner = basalt::model::StageTuner((int) g.n_layers, split_cuts[0], o.gpus.given.empty() && n == 2);
+            if (o.gpus.given.empty() && main_link_gbps > 0.0) {
+                std::vector<double> links(n, 0.0);
+                links[0] = main_link_gbps;
+                for (size_t i = 1; i < n; ++i) links[i] = pstages[n - 1 - i]->link_gbps;
+                first = basalt::model::link_stage_cuts(
+                    first, basalt::model::shares_for(o.gpus, basalt::model::ShareUse::Stages).of,
+                    links, (int) g.n_layers, 2);
+                peers.peer_set_stages(first);
+            }
+            split_cuts.clear();
             for (size_t i = 1; i < n; ++i) {
+                const int lo_i = first[i];
+                const int hi_i = i + 1 < n ? first[i + 1] : (int) g.n_layers;
+                if (hi_i <= lo_i) continue;
                 PromptStage& st = *pstages[n - 1 - i];
-                st.lo = first[i];
-                st.hi = i + 1 < n ? first[i + 1] : g.n_layers;
+                st.lo = lo_i;
+                st.hi = hi_i;
+                split_cuts.push_back(lo_i);
+            }
+            std::vector<std::unique_ptr<PromptStage>> kept;
+            for (size_t j = 0; j < pstages.size(); ++j) {
+                const size_t card = n - 1 - j;
+                const int lo_i = first[card];
+                const int hi_i = card + 1 < n ? first[card + 1] : (int) g.n_layers;
+                if (hi_i > lo_i) kept.push_back(std::move(pstages[j]));
+            }
+            pstages = std::move(kept);
+            if (pstages.empty()) {
+                basalt::core::log_prompt_split_off("basalt generate", "peer link is too narrow for prompt layers");
+                ok = false;
+            } else {
+                split_tuner = basalt::model::StageTuner((int) g.n_layers, split_cuts[0],
+                                                        o.gpus.given.empty() && pstages.size() == 1);
             }
             uint64_t images = 0;
             for (size_t j = 0; ok && j < pstages.size(); ++j) {
@@ -251,7 +279,7 @@ int prompt_split(Context& context) {
                 images += st.image_bytes;
             }
             if (!ok) {
-                basalt::core::log_prompt_split_off("basalt generate", "its weights' sizes");
+                if (!pstages.empty()) basalt::core::log_prompt_split_off("basalt generate", "its weights' sizes");
                 err.clear();
             } else {
                 // its pinned RAM (the weights' images, the two hand-off buffers of each card that hands chunks on, the
@@ -278,6 +306,7 @@ int prompt_split(Context& context) {
     // and filled in the start's pass from the bytes it places on CUDA0 (a range CUDA0 does not hold is read from the file).
     // The images join the pass once every stage has its own.
     std::vector<basalt::core::LoadPlan> images(pstages.size());
+    std::vector<std::function<bool(std::string&)>> stage_after;
     for (size_t j = 0; j < pstages.size() && split_stages > 0; ++j) {
         PromptStage& st = *pstages[j];
         const basalt::core::OnDevice on(st.dev);
@@ -300,7 +329,7 @@ int prompt_split(Context& context) {
             // prompt with them widened to bf16 (Gemm::bf16_w): the stage's image takes those widened values in place of
             // the file's bf16, so that its layers read the prompt as the main card would (bitwise)
             if (!hc8_names.empty())
-                context.after->push_back([&st, w_at, &hc8_names](std::string& e) { return hc8_widen_into(st, w_at, hc8_names, e); });
+                stage_after.push_back([&st, w_at, &hc8_names](std::string& e) { return hc8_widen_into(st, w_at, hc8_names, e); });
             continue;
         }
         (void) cudaGetLastError();
@@ -308,7 +337,8 @@ int prompt_split(Context& context) {
                                                                    (err.empty() ? std::string("no memory") : err), true);
         err.clear();
         for (auto& x : pstages)
-            if (x->image != nullptr) cudaFreeHost(x->image);
+            if (x->image != nullptr) { cudaFreeHost(x->image); x->image = nullptr; }
+        stage_after.clear();
         pstages.clear();
         split_stages = 0;
     }
@@ -319,6 +349,7 @@ int prompt_split(Context& context) {
             on.push_back({pstages[j]->dev, (int) pstages[j]->lo, (int) pstages[j]->hi, basalt::core::StageHome::PinnedRam,
                           pstages[j]->image_bytes});
         }
+        for (auto& fn : stage_after) context.after->push_back(std::move(fn));
         basalt::core::log_prompt_split("basalt generate", on);
     }
     if (split_stages == 0) peers.peer_drop_stages();   // the start line shows no prompt layers
