@@ -83,6 +83,7 @@ static_assert(basalt::kernels::cpu::MAXT * 10 <= kMaxWindowEntries, "a verify wi
 
 void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k,
                                 float* out) {
+    basalt::core::ExpertFileTraceScope expert_file_trace("decode/expert_dispatch/expert_pool_dispatch_multi");
     using namespace basalt::kernels::cpu;
     if (d.failed) return;
     if (n_tok < 1 || n_tok > MAXT) {
@@ -316,6 +317,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
 }
 
 void expert_hit_run(void* user, void* stream, HitPhase phase, const int32_t* ids, int64_t k) {
+    basalt::core::ExpertFileTraceScope expert_file_trace("decode/expert_dispatch/expert_hit_run");
     ExpertDispatch& d = *(ExpertDispatch*) user;
     if (d.failed) return;
     cudaStream_t cs = (cudaStream_t) stream;

@@ -5,6 +5,7 @@
 namespace basalt::models::qwen4exp::generate {
 
 int cache_fill(Context& context) {
+    basalt::core::ExpertFileTraceScope expert_file_trace("load/cache_fill");
     auto& o = *context.o;
     auto& split_at = *context.split_at;
     auto& multi_gpu = *context.multi_gpu;
@@ -139,6 +140,7 @@ int cache_fill(Context& context) {
         if (prefilled > 0)
             context.after->push_back([&xcache, &profile, srcp](std::string& e) {
                 const basalt::core::OnDevice on(0);
+                basalt::core::ExpertFileTraceScope trace("startup-verify/main");
                 return xcache.verify_slot(xcache.slot_of(profile[0].first, profile[0].second),
                                           srcp->blob(profile[0].first, profile[0].second), e,
                                           (int64_t) basalt::kernels::cpu::expert_layout().blob_bytes(profile[0].first));
@@ -197,6 +199,7 @@ int cache_fill(Context& context) {
         }
         context.after->push_back([&st, srcp](std::string& e) {
             const basalt::core::OnDevice on(st.dev);
+            basalt::core::ExpertFileTraceScope trace("startup-verify/stage");
             if (st.cache.verify_slot(st.cache.slot_of(st.profile[0].first, st.profile[0].second),
                                      srcp->blob(st.profile[0].first, st.profile[0].second), e,
                                      (int64_t) basalt::kernels::cpu::expert_layout().blob_bytes(st.profile[0].first)))

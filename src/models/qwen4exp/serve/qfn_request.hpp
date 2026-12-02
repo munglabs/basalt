@@ -191,6 +191,7 @@ private:
     bool can_yield(int64_t q, int64_t b0, int ys, bool beside = false);
     bool park_read(int64_t q, int ys, std::string& ye, int64_t chunk = 0);
     SplitPlan split_plan(int64_t a0, int64_t b0, const char* no_split);
+    bool split_backed(int64_t end, int64_t chunk, int stages, const std::vector<int>& cuts);
     bool read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool& ran, std::string& e);
     bool read_part(int64_t a0, int64_t b0, std::string& e);
     DecSnap dec_snap();

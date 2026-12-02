@@ -123,6 +123,7 @@ bool QfnRuntime::adapt_peers(const std::vector<int32_t>& r0, std::string& perr) 
 }
 
 void QfnRuntime::apply_pending(bool wait, bool exchanges) {
+    basalt::core::ExpertFileTraceScope expert_file_trace("serve/tiers/QfnRuntime::apply_pending");
     if (peer.valid()) {
         if (!wait) peer.apply_pending(wait);
         else if (peer_landing) { peer.apply_pending(true); peer_landing = false; }
@@ -271,6 +272,7 @@ void QfnRuntime::rank_once(std::vector<Swap>& swaps, size_t room) {
 }
 
 bool QfnRuntime::adapt() {
+    basalt::core::ExpertFileTraceScope expert_file_trace("serve/tiers/QfnRuntime::adapt");
     if (!pending.empty()) return true;   // the previous swaps are still in flight
     std::vector<Swap> swaps;
     rank_swaps(swaps, false);
@@ -447,6 +449,7 @@ bool QfnRuntime::xq_round(std::vector<Swap>* ranked) {
 
 // `wait`: step (3) waits for the copies even with the landed words (the batch windows, a drain)
 bool QfnRuntime::xq_advance(bool wait) {
+    basalt::core::ExpertFileTraceScope expert_file_trace("serve/tiers/QfnRuntime::xq_advance");
     if (xq_stage == 0) return true;
     if (xq_stage == 2) ver.flush_post_launch();
     const bool nowait = xq_stage == 2 && xq_words && !wait;

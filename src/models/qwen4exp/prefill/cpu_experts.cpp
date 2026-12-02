@@ -47,6 +47,7 @@ bool Prefill::Run::Chunk::Experts::Group::cpu_download() {
 }
 
 void Prefill::Run::Chunk::Experts::Group::cpu_select() {
+    basalt::core::ExpertFileTraceScope expert_file_trace("prefill/cpu_experts/cpu_select");
     if (cpu_maybe) {
         // Experts outside the VRAM cache with a host copy and few rows go to the CPU, fewest rows first, up to the
         // share at which the CPU and the GPU's streaming end together.  "Outside" is the cache's own table, not
@@ -79,6 +80,7 @@ void Prefill::Run::Chunk::Experts::Group::cpu_select() {
 }
 
 bool Prefill::Run::Chunk::Experts::Group::cpu_start() {
+    basalt::core::ExpertFileTraceScope expert_file_trace("prefill/cpu_experts/cpu_start");
     // unweighted rows land in Dm's row order, so the combine weights them like any other row
     if (rows_cpu > 0) {
         const size_t want = (size_t) rows_cpu * N;

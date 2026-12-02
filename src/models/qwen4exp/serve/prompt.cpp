@@ -2,6 +2,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_request.hpp"
+#include "prompt_split_policy.hpp"
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -55,11 +56,22 @@ int QfnRuntime::init_prompt_paths() {   // 0: ready; 1: failed (err set); 2: fai
 bool QfnRuntime::split_region(PromptStage& st, int64_t cells, int64_t chunk, int64_t l0, int64_t l1, uint8_t*& w_at, uint8_t*& s_at, uint8_t*& b_at) {
     const basalt::core::ExpertCache& pc = st.tier->cache();
     uint8_t* base = const_cast<uint8_t*>(pc.device_slot(0));
-    auto down = [](uint8_t* p) { return (uint8_t*) ((uintptr_t) p & ~(uintptr_t) 255); };
-    w_at = down(base + pc.bytes() - st.image_bytes);
-    s_at = down(w_at - basalt::core::prompt_session_bytes(g, cells, l0, l1));
+    w_at = s_at = b_at = nullptr;
+    if (base == nullptr || pc.bytes() <= 0 || cells <= 0 || cells > o.max_context + 64 || chunk <= 0 ||
+        l0 < st.lo || l1 > st.hi || l0 >= l1 ||
+        (o.vision && (st.mrope == nullptr || cells > st.mrope_cells))) return false;
+    // Price each aligned region before forming pointers or carving state into it.
+    uint64_t left = (uint64_t) pc.bytes();
+    auto take = [&](uint64_t bytes, uint8_t*& at) {
+        uintptr_t address = 0;
+        if (!split_take_region((uintptr_t) base, bytes, left, address)) return false;
+        at = (uint8_t*) address;
+        return true;
+    };
+    if (!take(st.image_bytes, w_at) ||
+        !take(basalt::core::prompt_session_bytes(g, cells, l0, l1), s_at)) return false;
     basalt::core::prompt_session_carve(g, cells, K, s_at, st.ss, l0, l1);
-    b_at = down(s_at - basalt::prefill::Prefill::bytes_needed(g, st.ss, chunk));
+    if (!take(basalt::prefill::Prefill::bytes_needed(g, st.ss, chunk), b_at)) return false;
     // the loan leaves the tier a tenth of its slots, as the main card's
     return b_at >= base + pc.bytes() / 10;
 }
@@ -72,6 +84,7 @@ bool QfnRuntime::split_region(PromptStage& st, int64_t cells, int64_t chunk, int
 // holding an expert it does not own, which is silent and produces plausible tokens.
 // (split in two halves so a layer split can queue every stage's copies before it waits for any)
 bool QfnRequest::refill_issue(PfPart& p, std::string& e, bool assign) {
+    basalt::core::ExpertFileTraceScope expert_file_trace("models/qwen4exp/serve/prompt/QfnRequest::refill_issue");
     const basalt::core::OnDevice on(p.dev);
     for (const auto& [i, slot] : p.lent) {   // queued, one wait
         const uint8_t* b = runtime_.srcp->blob(i / runtime_.g.n_expert, i % runtime_.g.n_expert);

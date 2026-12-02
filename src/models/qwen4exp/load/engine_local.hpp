@@ -28,6 +28,8 @@
 #include "basalt/core/spin_wait.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
 #include "basalt/core/staged_copy.hpp"
+#include "basalt/core/on_device.hpp"
+#include "basalt/models/qwen4exp/kernels/mrope.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/core/weights.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
@@ -166,7 +168,19 @@ struct GpuStage {
 /// given their layers' state back.  A stage's dense weights (an image in pinned RAM), session and prompt buffers live in
 /// its tier's last slots, lent for the prompt and refilled after it, so outside a prompt the tier is as before.
 struct PromptStage {
+    PromptStage() = default;
+    PromptStage(const PromptStage&) = delete;
+    PromptStage& operator=(const PromptStage&) = delete;
+    ~PromptStage() {
+        if (mrope == nullptr) return;
+        const basalt::core::OnDevice on(dev);
+        (void) cudaDeviceSynchronize();
+        if (basalt::kernels::mrope_table() == mrope) basalt::kernels::mrope_table_set(nullptr);
+        (void) cudaFree(mrope);
+    }
     int dev = -1;
+    int32_t* mrope = nullptr;             ///< stable storage outside the expert-slot loan
+    int64_t mrope_cells = 0;
     size_t tier_at = 0;                   ///< its tier among the expert tiers (0: the first)
     basalt::core::PeerExperts* tier = nullptr;
     double link_gbps = 0;                 ///< its card's probed host->device link

@@ -37,6 +37,18 @@
 
 namespace basalt::core {
 
+void FileExpertSource::trace_file_access(int64_t layer, int64_t expert, const char* pathway,
+                                         const char* reason) const {
+    if (!expert_file_trace_enabled()) return;
+    // Placement state is owned by placement writers; read-ahead must not inspect it for diagnostics.
+    basalt::log::info("basalt expert-file", "phase=%s origin=%s caller=%s pathway=%s reason=%s layer=%lld expert=%lld "
+                      "bytes=%llu counter_file_reads=%lld",
+                      file_trace_phase_.load(std::memory_order_relaxed), ExpertFileTraceScope::origin(),
+                      ExpertFileTraceScope::caller(), pathway, reason,
+                      (long long) layer, (long long) expert, (unsigned long long) layer_blob_bytes_[(size_t) layer],
+                      (long long) file_reads_.load(std::memory_order_relaxed));
+}
+
 namespace detail {
 
 bool make_cache_complement_plan(
@@ -324,6 +336,7 @@ void FileExpertSource::close() {
     exchanges_ = 0;
     spare_free_.clear();
     file_reads_.store(0);
+    file_trace_phase_.store("startup", std::memory_order_relaxed);
     complement_arena_ = nullptr;
     complement_host_ = nullptr;
     complement_device_ = nullptr;
@@ -373,12 +386,14 @@ bool FileExpertSource::copy_from_files(int64_t layer, int64_t expert, uint8_t* d
     if (dst == nullptr || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return false;
     const uint8_t* b = mapped_blob(layer, expert);
     if (b == nullptr) return false;
+    trace_file_access(layer, expert, "mapped-copy", "explicit-file-copy");
     std::memcpy(dst, b, (size_t) layer_blob_bytes_[(size_t) layer]);
     return true;
 }
 
 bool plan_cache_slots(LoadPlan& plan, ExpertSource& src, ExpertCache& cache, int device, const std::pair<int32_t, int32_t>* pairs,
                       const int32_t* slots, int64_t n, std::string& err) {
+    ExpertFileTraceScope trace("source/plan_cache_slots");
     const auto& lay = basalt::kernels::cpu::expert_layout();
     for (int64_t i = 0; i < n; ++i) {
         const auto [layer, expert] = pairs[i];
@@ -418,7 +433,10 @@ bool FileExpertSource::advise_pairs(const std::pair<int32_t, int32_t>* pairs, in
         // an expert held in RAM is not read from the file
         if (complement_ready_ && complement_offsets_[(size_t) l * (size_t) n_expert_ + (size_t) e] != kNoComplement)
             continue;
-        if (const uint8_t* b = mapped_blob(l, e)) basalt::platform::advise_willneed(b, layer_blob_bytes_[(size_t) l]);
+        if (const uint8_t* b = mapped_blob(l, e)) {
+            basalt::platform::advise_willneed(b, layer_blob_bytes_[(size_t) l]);
+            trace_file_access(l, e, "read-ahead-advice", "read-ahead");
+        }
     }
     return true;
 }
@@ -443,6 +461,7 @@ bool FileExpertSource::copy_blob(int64_t layer, int64_t expert, uint8_t* dst) {
             return true;
         }
     }
+    ExpertFileTraceScope trace("source/copy_blob");
     const auto t0 = std::chrono::steady_clock::now();
     if (!copy_from_files(layer, expert, dst)) return false;
     file_us_.fetch_add((uint64_t) std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count(),
@@ -458,6 +477,7 @@ bool FileExpertSource::file_extent(int64_t layer, int64_t expert, int& fd, uint6
     // a blob held in RAM (the complement, or a staged exchange) is not read from the file
     if (complement_ready_ && (complement_offsets_[index] != kNoComplement || (!override_.empty() && override_[index] != nullptr)))
         return false;
+    trace_file_access(layer, expert, "extent-query", "file-eligible");
     fd = fd_;
     offset = file_off_ + (uint64_t) (b - base_);
     return true;
@@ -758,6 +778,7 @@ bool FileExpertSource::plan_cache_complement(
             it.host = (uint8_t*) host + offsets[index];
             it.count = on_gpu[index] ? 0 : it.bytes;
             read_bytes += it.bytes;
+            trace_file_access(layer, expert, "file-read-queued", "startup-complement");
             load_plan.add(it);
         }
     pending_complement_ = PendingComplement{0, false, note, pin, pin_t0, alloc_s, read_bytes, lend, n_slots,
@@ -788,6 +809,7 @@ bool FileExpertSource::plan_cache_complement(
             basalt::log::info("basalt", "FileExpertSource: %lld free places for the adaptive swaps (%zu blob sizes, %.0f MiB)",
                          (long long) spare_free_.size(), spare_sizes.size(), (double) (at - spare_at) / 1048576.0);
     }
+    file_trace_phase_.store("complement-planned", std::memory_order_relaxed);
     complement_ready_ = true;
     return true;
 }
@@ -896,6 +918,7 @@ bool FileExpertSource::finish_complement(bool unbuffered, std::string& err) {
                              "file when needed)",
                      pc.additional_gpu);
     }
+    file_trace_phase_.store("complement-finished", std::memory_order_relaxed);
     return true;
 }
 
@@ -1139,6 +1162,7 @@ uint64_t FileExpertSource::top_up(const std::vector<std::pair<int32_t, int32_t>>
         it.bytes = layer_blob_bytes_[(size_t) pick[k].first];
         it.host = (uint8_t*) arena + (size_t) at[k];
         it.count = 0;
+        trace_file_access(pick[k].first, pick[k].second, "file-read-queued", "top-up-unheld");
         top_plan.add(it);
     }
     Loader top_loader;
@@ -1247,6 +1271,7 @@ bool FileExpertSource::spare_release(int64_t layer, int64_t in) {
 
 bool FileExpertSource::equals_file(int64_t layer, int64_t expert, const uint8_t* bytes) const {
     if (bytes == nullptr || layer < 0 || layer >= n_layers_) return false;
+    ExpertFileTraceScope trace("source/equals_file");
     std::vector<uint8_t> f((size_t) layer_blob_bytes_[(size_t) layer]);
     return copy_from_files(layer, expert, f.data()) && std::memcmp(f.data(), bytes, f.size()) == 0;
 }
@@ -1335,6 +1360,10 @@ const uint8_t* FileExpertSource::blob(int64_t layer, int64_t expert) {
         if (result != nullptr)
             file_read_bytes_.fetch_add(layer_blob_bytes_[(size_t) layer], std::memory_order_relaxed);
         if (complement_ready_ && result != nullptr) file_reads_.fetch_add(1, std::memory_order_relaxed);
+        if (result != nullptr && expert_file_trace_enabled())
+            trace_file_access(layer, expert, "mapped-lookup",
+                              complement_ready_ && complement_offsets_[index] != kNoComplement
+                                  ? "resident-address-unavailable" : "no-resident-place");
     }
     if (result != nullptr) ++reads_;
     return result;
@@ -1358,6 +1387,7 @@ struct FileExpertSource::AdviseWorker {
         th.join();
     }
     void run() {
+        ExpertFileTraceScope trace("source/read-ahead-worker");
         std::vector<std::pair<int32_t, int32_t>> batch;
         for (;;) {
             {
@@ -1366,6 +1396,8 @@ struct FileExpertSource::AdviseWorker {
                 if (q.empty()) return;
                 batch.swap(q);
             }
+            // Unresolved: the queue lock does not synchronize advise_pairs' complement reads
+            // with placement writers. Joining on destruction only protects teardown.
             (void) src->advise_pairs(batch.data(), (int64_t) batch.size());
             batch.clear();
         }

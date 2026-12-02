@@ -285,6 +285,7 @@ bool PeerExperts::read_until(int64_t m, std::string& err) {
 }
 
 bool PeerExperts::fill(const std::vector<std::pair<int32_t, int32_t>>& pick, LoadPlan& reads, std::string& err) {
+    ExpertFileTraceScope trace("core/peer_experts/PeerExperts::fill");
     const auto& lay = basalt::kernels::cpu::expert_layout();
     const int device = device_;
     const int64_t n_layers = n_layers_, n_expert = n_expert_;
@@ -324,6 +325,7 @@ bool PeerExperts::fill(const std::vector<std::pair<int32_t, int32_t>>& pick, Loa
 }
 
 bool PeerExperts::verify_fill(std::string& err) {
+    basalt::core::ExpertFileTraceScope expert_file_trace("startup-verify/peer");
     const auto& lay = basalt::kernels::cpu::expert_layout();
     On on(device_);
     if (!cache_.verify_slot(res_[(size_t) (first_.first * n_expert_ + first_.second)], src_->blob(first_.first, first_.second), err,
@@ -598,6 +600,7 @@ bool PeerExperts::finish(float* out, std::string& err) {
 }
 
 bool PeerExperts::adapt(const float* usage, const int32_t* res0, int max_swaps, std::string& err) {
+    basalt::core::ExpertFileTraceScope expert_file_trace("core/peer_experts/PeerExperts::adapt");
     if (!evicting_.empty() || max_swaps <= 0) return true;
     // experts whose refill is still landing are not resident yet: they must not be picked again as candidates
     // (their slots belong to no resident expert, so no victim can collide with them)
@@ -721,6 +724,7 @@ bool PeerExperts::lend(int32_t first, std::vector<std::pair<int32_t, int32_t>>& 
 }
 
 bool PeerExperts::give_back(const std::vector<std::pair<int32_t, int32_t>>& lent, std::string& err) {
+    basalt::core::ExpertFileTraceScope expert_file_trace("core/peer_experts/PeerExperts::give_back");
     if (lent.empty()) return true;
     const auto& lay = basalt::kernels::cpu::expert_layout();
     On on(device_);
@@ -747,6 +751,7 @@ bool PeerExperts::give_back_wait(std::vector<std::pair<int32_t, int32_t>>& lent,
 }
 
 bool PeerExperts::place(const std::vector<std::pair<int32_t, int32_t>>& want, int64_t& moved, std::string& err) {
+    basalt::core::ExpertFileTraceScope expert_file_trace("core/peer_experts/PeerExperts::place");
     moved = 0;
     if (fsrc_ != nullptr) { err = "peer experts: an exclusive tier has no RAM copy to place from"; return false; }
     if (!asleep_.empty()) { err = "peer experts: the tier is asleep"; return false; }
@@ -795,6 +800,7 @@ bool PeerExperts::sleep(std::string& err) {
 }
 
 bool PeerExperts::wake(std::string& err, std::function<bool(const void*, uint64_t)> ready) {
+    basalt::core::ExpertFileTraceScope expert_file_trace("core/peer_experts/PeerExperts::wake");
     if (asleep_.empty()) return true;
     {
         On on(device_);
@@ -843,6 +849,7 @@ bool PeerExperts::wake_wait(std::string& err) {
 }
 
 bool PeerExperts::issue_pending(bool wait) {
+    basalt::core::ExpertFileTraceScope expert_file_trace("core/peer_experts/PeerExperts::issue_pending");
     if (evicting_.empty()) return true;
     On on(device_);
     if (wait) cudaEventSynchronize(evict_ev_);

@@ -1,4 +1,5 @@
 #include "basalt/core/prompt_stage.hpp"
+#include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "context.hpp"
 
@@ -38,6 +39,20 @@ int split_plan(Context& context) {
                 basalt::log::warn("basalt generate", "prompt split: off (CUDA%d's control vector: %s)", st->dev, err.c_str());
                 err.clear();
                 off = "the control vector's tables on a tier card";
+            }
+            // Allocate before the expert cache is sized, so its free-memory budget includes the table.
+            if (off == nullptr && o.vision) {
+                const auto& positions = *context.mrope_host;
+                if (positions.empty() || cudaMalloc(&st->mrope, positions.size() * sizeof(int32_t)) != cudaSuccess ||
+                    basalt::core::device_copy(st->mrope, positions.data(), positions.size() * sizeof(int32_t),
+                                              cudaMemcpyHostToDevice) != cudaSuccess ||
+                    cudaDeviceSynchronize() != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    off = "a tier card's image position table";
+                } else {
+                    st->mrope_cells = (int64_t) positions.size() / 3;
+                    basalt::kernels::mrope_table_set(st->mrope);
+                }
             }
             if (off == nullptr) pstages.push_back(std::move(st));
         }
@@ -309,9 +324,11 @@ int prompt_split(Context& context) {
     if (split_stages == 0) peers.peer_drop_stages();   // the start line shows no prompt layers
     // ---- the start's one pass: every byte the phases queued lands, then what needs them landed runs
     if (!basalt::core::place_start(*context.loader, *context.reads, err)) return fatal_start_error("reading the model: " + err);
+    src.set_file_trace_phase("qwen4exp/startup-validation");
     for (auto& step : *context.after)
         if (!step(err)) return fatal_start_error(err);
     context.after->clear();
+    src.set_file_trace_phase("qwen4exp/runtime");
     drive.d.peer = peer.valid() ? &peer : nullptr;
 
     context.read_cap = read_cap;

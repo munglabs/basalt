@@ -16,6 +16,7 @@
 #pragma once
 
 #include "basalt/core/expert_cache.hpp"
+#include "basalt/core/expert_file_trace.hpp"
 #include "basalt/core/hit_hook.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/core/ram_load.hpp"
@@ -371,11 +372,19 @@ public:
     void set_file_cache(const FileCache& c) { file_cache_ = c; }
     /// Debug: whether `bytes` equal the expert's bytes in the model files.
     bool equals_file(int64_t layer, int64_t expert, const uint8_t* bytes) const;
-    /// With the compact copy ready: blobs read from the mapped file since (what the plain mmap mode may read from
-    /// the SSD).  0 in a steady resident mode; lend-region experts that did not fit the RAM count here.
+    /// Experimental trace phase; call only at a lifecycle boundary, with a string literal.
+    /// Model-specific load paths may mark startup validation and runtime.
+    /// Other paths retain source lifecycle labels; this relaxed snapshot does not synchronize placement.
+    void set_file_trace_phase(const char* phase) { file_trace_phase_.store(phase, std::memory_order_relaxed); }
+    /// Successful blob() lookups into the mapping after complement planning, including startup validation.
+    /// Cumulative logical accesses, not physical disk reads; copies and direct load-plan reads are excluded.
+    /// Trace counter_file_reads reports this value; extent-query and read-ahead-advice do not increment it.
+    /// An approximate relaxed snapshot, not an event ID or the count caused by that trace line.
     int64_t file_reads() const { return file_reads_.load(std::memory_order_relaxed); }
     /// CS-T per-tier counters: blobs served from the RAM copy, and the bytes read from the mapped files (the blobs
-    /// `file_reads` counts, plus the prompt path's copies of them).
+    /// `file_reads` counts, startup lookups before planning, and copy_blob file copies).
+    /// Does not count read-ahead, equals_file, or direct LoadPlan reads; does not measure physical disk I/O.
+    /// Approximate independent relaxed snapshots; RAM, lookup count and bytes do not form a coherent set.
     int64_t ram_reads() const { return ram_reads_.load(std::memory_order_relaxed); }
     uint64_t file_read_bytes() const { return file_read_bytes_.load(std::memory_order_relaxed); }
     /// Every expert's bytes (n_layers x n_expert blobs).
@@ -398,6 +407,8 @@ public:
     int64_t reads() const override { return reads_; }
 
 private:
+    void trace_file_access(int64_t layer, int64_t expert, const char* pathway, const char* reason) const;
+    std::atomic<const char*> file_trace_phase_{"startup"};
     struct AdviseWorker;
     mutable std::unique_ptr<AdviseWorker> advise_worker_;
     mutable std::once_flag advise_once_;
