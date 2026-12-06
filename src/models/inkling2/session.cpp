@@ -20,6 +20,9 @@
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/vmm.hpp"
+#include "basalt/core/window_sync.hpp"
+#include "basalt/kernels/bf16_gemv.hpp"
+#include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
@@ -37,6 +40,7 @@
 #include "models/inkling2/expert_map.hpp"
 #include "models/inkling2/fill_drain.hpp"
 #include "models/inkling2/model.hpp"
+#include "models/inkling2/plan_charge.hpp"
 #include "models/inkling2/prompt.hpp"
 #include "models/inkling2/walk.hpp"
 
@@ -94,6 +98,7 @@ struct Scratch {
     float *q_ = nullptr, *r_ = nullptr, *sink_ = nullptr, *o_ = nullptr, *resid_ = nullptr, *fin_ = nullptr;
     void* att_scr_ = nullptr;
     void* xq_[3] = {};                       // the products' q8_1 inputs of the hidden width
+    float* deq_[3] = {};                     // the same inputs dequantized to fp32, for a BF16 trunk's projections
     void* xh_ = nullptr;                     // the MLP input as the experts' activation rows
     void* xo_ = nullptr;                     // the output projection's
     float *rlog_ = nullptr, *rw_ = nullptr;
@@ -133,6 +138,7 @@ struct Shared {
     float* tap = nullptr;                   // DSPARK HOOK: the drafter's features of a call's rows (dspark_tap_bytes)
     model::BatchShared batch;
     std::vector<Session*> heat_sessions;    // with copies: the sessions whose kept rows rank them (a batch counts on its leader)
+    int64_t kept_since_rebalance = 0;       // rows the slots' windows kept since the copies were last rebalanced (decode_kept)
     std::vector<std::pair<int, void*>> bufs;   // (device, allocation)
     ~Shared() {
         ds_batch.reset();
@@ -200,6 +206,7 @@ struct Shared {
         x.o_ = f(R * E); x.resid_ = f(R * E); x.fin_ = f(R * E);
         x.att_scr_ = alloc(attention_decode_scratch(max_rows, std::max<int64_t>(ctx, g.window)));
         for (void*& q : x.xq_) q = alloc(bk::native_q8_1_bytes((int) E, max_rows));
+        for (float*& d : x.deq_) d = f(R * E);
         x.xh_ = alloc((size_t) R * E * 2);
         x.xo_ = alloc(bk::native_q8_1_bytes(kOutRows, max_rows));
         x.rlog_ = f(R * g.n_expert); x.rw_ = f(R * g.n_used); x.ids_ = (int32_t*) alloc((size_t) R * g.n_used * 4);
@@ -594,6 +601,21 @@ public:
                 if (b.s == &s) fold_rows(std::clamp(kept[i], 0, b.rows), nullptr, b.row0);
         }
         batch_segs_.clear();
+        // Several sessions (one alone rebalances in its windows): the copies follow the slots' lookups too, between windows,
+        // after each kRebalanceRows a slot of kept rows. A request's first grows rank by the rows before it, which may be
+        // another conversation's; what that ranking sent back returns once the slots' own rows route to it.
+        if (heat_tally_ && !rebalances() && m_.copies() && !m_.lent() && m_.promoted() > 0 && m_.promoted() < m_.spill().spilled) {
+            for (int i = 0; i < n; ++i) sh_->kept_since_rebalance += std::max(0, kept[i]);
+            if (sh_->kept_since_rebalance >= kRebalanceRows * n) {
+                sh_->kept_since_rebalance = 0;
+                const std::lock_guard<std::recursive_mutex> place(m_.placement_mu());
+                if (!feed_heat()) return wedged();
+                const int64_t held = m_.card_copies();
+                if (const int swaps = m_.rebalance(kRebalanceSwaps); swaps > 0 || m_.wedged())
+                    m_.log_copy_change(("rebalance between windows (" + std::to_string(swaps) + " swaps)").c_str(), held, 0, true);
+                if (m_.wedged()) return wedged();
+            }
+        }
         return {};
     }
 
@@ -1033,17 +1055,6 @@ public:
         if (dspark_.on()) backed_ = std::min(backed_, std::max<int64_t>(0, dspark_.backed_cells() - kDsBlock));
     }
 
-    // The KV pool: before a run reaches `positions`, the full visits' caches and the drafter's full layers back them from
-    // their card's pool (in steps of an allocation granule of the visits' caches), and when the card has no room the RAM
-    // experts' card copies go back to RAM first, the lowest ranked first. False when the pool is short (nothing changes
-    // then), or when even without any copy the card has no room.
-    static constexpr uint64_t kElasticKeep = 512ull << 20;   // free bytes a grow leaves (the driver, the graphs)
-    // A slot's window graphs: past kWindowGraphs the least recently run goes. A handle cap for each slot, not a device
-    // budget: it holds one launch bound's widths with room to spare, and at kWindowGraphBytes, the largest graph a window
-    // of this model has taken, one slot's graphs stay within a third of what a grow leaves free. Each slot keeps its own.
-    static constexpr size_t kWindowGraphs = 16;
-    static constexpr uint64_t kWindowGraphBytes = 10ull << 20;
-    static_assert(kWindowGraphs * kWindowGraphBytes <= kElasticKeep / 3, "one slot's window graphs leave the driver its room");
     // The copies' placement changes at positions the token stream fixes (window_limit): a rebalance every kRebalanceRows
     // positions of a turn, the prompt loan kLoanLagRows positions after the turn's first window (its uploads overlap the
     // windows before).
@@ -1069,12 +1080,22 @@ public:
     model::Result grow_failed(const std::string& err) const {
         return {m_.wedged() ? model::Status::Error : model::Status::Refused, "inkling2: " + err};
     }
+    // The KV pool: before a run reaches `positions`, the full visits' caches and the drafter's full layers back them from
+    // their card's pool (in steps of an allocation granule of the visits' caches), and when the card has no room the RAM
+    // experts' card copies go back to RAM first, the lowest ranked first, until the grow leaves the effective reserve
+    // (held_free) free by the counted room, as far as copies remain: best effort. False when the pool is short (nothing
+    // changes then), or when even without any copy the card has no room.
     bool ensure_positions(int64_t positions, std::string& err) {
         if (positions <= backed_) return true;
         const std::lock_guard<std::recursive_mutex> place(m_.placement_mu());
         const int64_t target = std::min<int64_t>(m_.context(), (positions + kv_step() - 1) / kv_step() * kv_step());
-        uint64_t grow = grow_bytes(target, positions);
-        const uint64_t keep_free = m_.held_free(kElasticKeep);
+        // without --vram-reserve-mib a slot that takes a conversation beside another one counts its window graphs at their
+        // cap (InklingModel::slots_holding): the keep counts one slot's
+        const bool takes = !holding_ && m_.flags().kv_pool;
+        const uint64_t graph_room = takes && !m_.spare_given() && m_.slots_holding() > 0
+                                        ? (uint64_t) kWindowGraphs * kWindowGraphMiB * kPlanMiB : 0;
+        uint64_t grow = grow_bytes(target, positions) + graph_room;
+        const uint64_t keep_free = m_.held_free(m_.elastic_keep());
         const int64_t at = backed_;
         // the pool first: a short pool changes nothing
         for (int c = 0; c < m_.cards(); ++c)
@@ -1144,7 +1165,7 @@ public:
                                   (long long) at, err.c_str());
             m_.sync_room();
             backing0 = backing_bytes();   // the reading includes what the first try mapped
-            grow = grow_bytes(target, positions);    // and the retry needs only what it left
+            grow = grow_bytes(target, positions) + graph_room;    // and the retry needs only what it left
             if (make_room()) {
                 err.clear();
                 mapped = map();
@@ -1158,9 +1179,17 @@ public:
             err = "the caches cannot grow to " + std::to_string(target) + " positions: " + err;
             return false;
         }
-        if (positions <= backed_) return true;
-        err = "the caches do not back the requested positions";
-        return false;
+        if (positions > backed_) {
+            err = "the caches do not back the requested positions";
+            return false;
+        }
+        if (takes) {
+            holding_ = true;
+            graph_room_ = graph_room;
+            ++m_.slots_holding();
+            m_.account((int64_t) graph_room);
+        }
+        return true;
     }
     // The most rows a prompt read takes as decode windows (a longer one runs the prompt path).
     int window_read() const { return m_.has_spill() ? kSpillWindowRead : kChunkRead; }
@@ -1198,6 +1227,14 @@ public:
             m_.kv_pool(0).pool.give(d0 - d1);
         }
         m_.account((int64_t) backing_bytes() - (int64_t) base);
+        if (backed_keep == 0 && holding_) {   // the conversation left: its window graphs with it, and their count
+            cudaStreamSynchronize(stream_);
+            graphs_.clear();
+            m_.account(-(int64_t) graph_room_);
+            graph_room_ = 0;
+            holding_ = false;
+            --m_.slots_holding();
+        }
         count_backed();
         if ((int64_t) hist_.size() > keep) hist_.resize((size_t) keep);
         return caches_usable();
@@ -1226,7 +1263,7 @@ public:
         for (size_t i = 0; i < owners.size(); ++i) {
             Session& o = *owners[i];
             samples[i].resize((size_t) expert_pairs());
-            if (cudaStreamSynchronize(o.stream_) != cudaSuccess ||
+            if (core::window_sync::host_sync(o.stream_) != cudaSuccess ||
                 basalt::core::device_copy(samples[i].data(), o.heat_tally_, samples[i].size() * 4, cudaMemcpyDeviceToHost) != cudaSuccess) {
                 m_.wedge();   // no ranking from a partial sample
                 basalt::log::error("basalt inkling2", "expert lookup counters could not be read; restart the engine");
@@ -1303,7 +1340,7 @@ public:
         if (m_.promoted() < m_.spill().spilled && !m_.lent()) {
             const int64_t before = m_.card_copies();
             const uint64_t grow = grow_bytes(keep, keep);
-            m_.promote(m_.held_free(kElasticKeep) + grow);
+            m_.promote(m_.held_free(m_.elastic_keep()) + grow);
             m_.note_shortage("position " + std::to_string(at));
             m_.log_copy_change(at == 0 ? "new conversation" : ("resume at " + std::to_string(at)).c_str(), before, grow);
         }
@@ -1332,8 +1369,9 @@ public:
             std::vector<core::DeviceRegion>& to = slot_card_[i] ? st.peer_regions : st.regions;
             if (c.ring) {   // the cells the positions up to pos + kWindowRows sit in: the ring's first ones until it wraps
                 const size_t cells = (size_t) std::min<int64_t>(c.cap, pos + kWindowRows);
-                to.push_back({c.k, (size_t) kKvHeads * cells * row_bytes()});
-                to.push_back({c.v, (size_t) kKvHeads * cells * row_bytes()});
+                const size_t rb = visit_row_bytes(true);
+                to.push_back({c.k, (size_t) kKvHeads * cells * rb});
+                to.push_back({c.v, (size_t) kKvHeads * cells * rb});
             }
             to.push_back({c.k_ring, kv_ring});
             to.push_back({c.v_ring, kv_ring});
@@ -1371,11 +1409,14 @@ public:
         if (stale_) return stale();
         if (m_.wedged()) return wedged();
         if (positions < 0 || positions > backed_) return {model::Status::Error, "inkling2: positions past the backed caches"};
+        const core::OnDevice on_main(m_.device());
         cudaStreamSynchronize(stream_);
+        if (lane_[1].stream) cudaStreamSynchronize(lane_[1].stream);   // the second card's caches stand on its stream
         kv.clear();
         const size_t run = (size_t) positions * cell_bytes();
         for (const VisitCache& c : vc_) {
             if (c.ring) continue;
+            const core::OnDevice here(m_.card_device(slot_card_[(size_t) (&c - vc_.data())]));   // the visit's caches stand on its own card
             core::ConversationKv k;
             k.format = cell_format();
             k.page_size = 1;
@@ -1400,11 +1441,14 @@ public:
         if (m_.wedged()) return wedged();
         if (positions < 0 || positions > m_.context()) return {model::Status::Error, "inkling2: positions past the context"};
         if (std::string e; !ensure_positions(positions, e)) return grow_failed(e);
+        const core::OnDevice on_main(m_.device());
         cudaStreamSynchronize(stream_);
+        if (lane_[1].stream) cudaStreamSynchronize(lane_[1].stream);   // the second card's caches stand on its stream
         const size_t run = (size_t) positions * cell_bytes();
         size_t i = 0;
         for (const VisitCache& c : vc_) {
             if (c.ring) continue;
+            const core::OnDevice here(m_.card_device(slot_card_[(size_t) (&c - vc_.data())]));   // the visit's caches stand on its own card
             if (i >= kv.size() || kv[i].format != cell_format() || kv[i].cells != positions || kv[i].heads != kKvHeads ||
                 kv[i].k.size() < run || kv[i].v.size() < run)
                 return {model::Status::Error, "inkling2: a parked conversation has other caches"};
@@ -1449,6 +1493,24 @@ public:
         return line;
     }
 
+    // The RAM experts want the card back (InklingModel::copy_room_wanted), this slot's caches grown to `positions` first.
+    uint64_t kv_room_wanted(int64_t positions) override {
+        if (!m_.flags().kv_pool) return 0;   // the caches are held whole: an idle one frees nothing
+        const int64_t target = std::min<int64_t>(m_.context(), (positions + kv_step() - 1) / kv_step() * kv_step());
+        return m_.copy_room_wanted(m_.held_free(m_.elastic_keep()) + (target > backed_ ? grow_bytes(target, positions) : 0));
+    }
+    // Caches gave room back (idle conversations left VRAM, a request's start trimmed its cells): the copies come back while
+    // the card has room.
+    void kv_room_take() override {
+        const std::lock_guard<std::recursive_mutex> place(m_.placement_mu());   // between windows
+        const uint64_t keep = m_.held_free(m_.elastic_keep());
+        if (m_.wedged() || m_.room() <= keep || m_.copy_room_wanted(keep) == 0 || !feed_heat()) return;
+        const int64_t before = m_.card_copies();
+        m_.promote(keep);
+        m_.note_shortage("caches gave room back");
+        m_.log_copy_change("caches gave room back", before);
+    }
+
     // ---- the console's experts: a lookup is a hit when its expert is on a GPU (the main card or the peer). With every expert
     // resident that is each window's rows times the experts a row takes at each of its visits; with a spill the card's running
     // counts say which experts the lookups went to, and those whose experts are in RAM are no hits
@@ -1471,6 +1533,12 @@ public:
             out.push_back(ce);
         }
         return out;
+    }
+    double off_card_expert_share() const override {
+        if (!m_.has_spill() || expert_pairs() <= 0) return 0.0;
+        int64_t off = m_.spill().spilled - m_.card_copies();
+        for (int l = 0; l < g_.n_layers; ++l) off -= m_.peer_n(l);
+        return std::clamp((double) off / (double) expert_pairs(), 0.0, 1.0);
     }
     bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override {
         if (!refresh_tally()) return false;
@@ -1523,7 +1591,7 @@ private:
             if (!k.ex_tally) continue;
             const core::OnDevice on_lane(k.device);
             if (cudaMemcpyAsync(tally_tmp_.data(), k.ex_tally, n * sizeof(uint32_t), cudaMemcpyDeviceToHost, k.stream) != cudaSuccess ||
-                cudaStreamSynchronize(k.stream) != cudaSuccess) {
+                core::window_sync::host_sync(k.stream) != cudaSuccess) {
                 tally_dirty_ = true;
                 return false;
             }
@@ -1591,8 +1659,17 @@ private:
         }
         // the projections: one product over every row of the fused matrix when the three inputs are one
         AttnPrep ap;
+        // A BF16 trunk: the rows are multiplied as they are, against the same q8_1 activations the Q8_0 paths multiply
+        // (dequantized, so the only difference left is the weight's precision).
+        const bool bf16_trunk = w.proj_bf16 != nullptr;
+        const auto bf16_part = [&](int s, const uint16_t* wb, float* y, int n_out) {
+            bk::dequant_q8_1_rows(x.xq_[s], x.deq_[s], (int64_t) rows * E, k.stream);
+            if (rows <= 8) bk::bf16_gemv_fp32_mmvf_multi(x.deq_[s], E, wb, y, n_out, E, n_out, rows, k.stream);
+            else bk::bf16_rows_dot(x.deq_[s], wb, y, rows, n_out, E, k.stream);
+        };
         if (!full && !msgs) {
-            bk::native_q8_planes_mmvq(w.proj, x.xq_[0], x.y_, E, kProj, rows, k.stream);
+            if (bf16_trunk) bf16_part(0, w.proj_bf16, x.y_, kProj);
+            else bk::native_q8_planes_mmvq(w.proj, x.xq_[0], x.y_, E, kProj, rows, k.stream);
             ap.yq = x.y_;
             ap.yk = x.y_ + kProjQ;
             ap.yv = x.y_ + kProjQ + kProjKV;
@@ -1600,14 +1677,20 @@ private:
         } else {
             float* yk = x.y_ + (size_t) rows * kProjQ;
             float* yv = yk + (size_t) rows * kProjKV;
-            // the three products in one launch, each row range with its own input (the same bits as three calls)
-            bk::Q80Segments sg;
-            sg.n = 3;
-            sg.row0[0] = 0, sg.row0[1] = kRowK, sg.row0[2] = kRowV;
-            sg.n_out[0] = kProjQ, sg.n_out[1] = sg.n_out[2] = kProjKV;
-            sg.x[0] = x.xq_[0], sg.x[1] = x.xq_[1], sg.x[2] = x.xq_[2];
-            sg.y[0] = x.y_, sg.y[1] = yk, sg.y[2] = yv;
-            bk::native_q8_planes_mmvq_segments(w.proj, kProj, sg, E, rows, k.stream);
+            if (bf16_trunk) {
+                bf16_part(0, w.proj_bf16, x.y_, kProjQ);
+                bf16_part(1, w.proj_bf16 + (size_t) kRowK * E, yk, kProjKV);
+                bf16_part(2, w.proj_bf16 + (size_t) kRowV * E, yv, kProjKV);
+            } else {
+                // the three products in one launch, each row range with its own input (the same bits as three calls)
+                bk::Q80Segments sg;
+                sg.n = 3;
+                sg.row0[0] = 0, sg.row0[1] = kRowK, sg.row0[2] = kRowV;
+                sg.n_out[0] = kProjQ, sg.n_out[1] = sg.n_out[2] = kProjKV;
+                sg.x[0] = x.xq_[0], sg.x[1] = x.xq_[1], sg.x[2] = x.xq_[2];
+                sg.y[0] = x.y_, sg.y[1] = yk, sg.y[2] = yv;
+                bk::native_q8_planes_mmvq_segments(w.proj, kProj, sg, E, rows, k.stream);
+            }
             ap.yq = x.y_;
             ap.yk = yk;
             ap.yv = yv;
@@ -1885,7 +1968,7 @@ private:
         const int stride = 2 * mr + kSegWords;
         // the tokens, positions, and segment table through a ring of pinned slots
         const int slot = (int) (stage_n_++ % kStage);
-        cudaEventSynchronize(stage_ev_[slot]);
+        core::window_sync::host_sync(stage_ev_[slot]);
         int32_t* io = io_h_ + (size_t) slot * stride;
         int64_t last = 0;
         for (int i = 0; i < rows; ++i) {
@@ -1996,7 +2079,7 @@ private:
             cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
             const bool query_ok = cudaStreamIsCapturing(k.stream, &cs) == cudaSuccess;
             if (fill_drain(true, query_ok, cs != cudaStreamCaptureStatusNone) == FillDrain::Wait &&
-                cudaStreamSynchronize(k.fl_st) == cudaSuccess) {
+                core::window_sync::host_sync(k.fl_st) == cudaSuccess) {
                 k.fl_pending = false;
                 continue;
             }
@@ -2188,18 +2271,18 @@ private:
             ~Unlock() { mu.unlock(); }
         } unlock{m_.placement_mu()};
         if (!sh_->cpu) return synced == cudaSuccess && fills;
-        if (synced == cudaSuccess && lane_[1].stream) synced = cudaStreamSynchronize(lane_[1].stream);
+        if (synced == cudaSuccess && lane_[1].stream) synced = core::window_sync::host_sync(lane_[1].stream);
         const bool joined = !fork_open_ && fills;
         fork_open_ = false;
         return sh_->cpu->leave(synced, joined) && synced == cudaSuccess && joined;
     }
     // An exit before that sync: the window stream is synchronized first.
     void release() {
-        if (admitted_) complete(cudaStreamSynchronize(stream_));
+        if (admitted_) complete(core::window_sync::host_sync(stream_));
     }
     // The end of a call that took admission: its closing sync, then the abort's verdict on its results.
     model::Result end_call(const char* failed) {
-        const cudaError_t synced = cudaStreamSynchronize(stream_);
+        const cudaError_t synced = core::window_sync::host_sync(stream_);
         const bool kept = complete(synced);
         if (synced != cudaSuccess) return {model::Status::Error, std::string("inkling2: ") + failed};
         if (!kept) return {model::Status::Error, "inkling2: the CPU experts were stopped"};
@@ -2245,7 +2328,7 @@ private:
     bool pick(const model::DecodeRequest& r, int t0, int rows, std::string& err) {
         const int32_t* p = draw(r, t0, rows, err, stream_);
         if (p == nullptr) return false;
-        if (cudaStreamSynchronize(stream_) != cudaSuccess) {
+        if (core::window_sync::host_sync(stream_) != cudaSuccess) {
             err = "the pick failed";
             return false;
         }
@@ -2285,7 +2368,7 @@ private:
                     return false;
                 }
                 if (d_hist_) {
-                    (void) cudaStreamSynchronize(st);
+                    (void) core::window_sync::host_sync(st);
                     cudaFree(d_hist_);
                 }
                 d_hist_ = fresh;
@@ -2378,6 +2461,8 @@ private:
     // the full visits' caches on each card, backed for their first backed_ cells from the card's KV pool
     core::PooledKv pooled_[2];
     int64_t backed_ = 0;
+    bool holding_ = false;        // the slot holds a conversation, counted in InklingModel::slots_holding
+    uint64_t graph_room_ = 0;     // its window graphs' bytes counted in the room while it does (the slots past the first)
     int32_t *pick_ = nullptr, *pick_h_ = nullptr, *io_h_ = nullptr;
     int32_t *pick_all_ = nullptr, *pick_all_h_ = nullptr;   // a greedy batch window's picks of every row (the leader's)
     cudaEvent_t stage_ev_[kStage] = {};

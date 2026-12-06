@@ -240,8 +240,8 @@ assert "FileExpertSource::prefetch" not in SOURCE  # inherits the no-op
 for path, label in [
     ("src/core/peer_experts.cpp", "startup-verify/peer"),
     ("src/models/qwen4exp/load/cache_fill.cpp", "startup-verify/main"),
-    ("src/models/qwen4exp/serve/vision.cpp", "QfnRuntime::enc_command"),
-    ("src/models/qwen4exp/serve/prompt.cpp", "QfnRequest::refill_issue"),
+    ("src/models/qwen4exp/serve/qfn_vision.cpp", "QfnEngine::vis_detach"),
+    ("src/models/qwen4exp/serve/qfn_read.cpp", "QfnRead::refill_issue"),
 ]:
     assert label in (ROOT / path).read_text()
 
@@ -259,7 +259,7 @@ for source, owners in {
 }.items():
     code = (ROOT / "src/models/qwen4exp" / source).read_text()
     for owner in owners:
-        body = function("QfnRuntime::" + owner + "(", code)
+        body = function("QfnEngine::" + owner + "(", code)
         assert body.index("ExpertFileTraceScope") < body.index("srcp->blob(")
 for source, signature in [("load/decode.cpp", "int decode("),
                           ("prefill/cpu_experts.cpp", "void Prefill::Run::Chunk::Experts::Group::cpu_select(")]:

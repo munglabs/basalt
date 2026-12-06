@@ -10,9 +10,9 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[3]
 MODEL = ROOT / "src/models/qwen4exp"
-state = (MODEL / "serve/qfn_state.hpp").read_text()
-finish = (MODEL / "serve/qfn_finish.cpp").read_text()
-start = finish.index("void QfnRuntime::report_source_counts(")
+state = (MODEL / "serve/qfn_engine.hpp").read_text()
+finish = (MODEL / "serve/qfn_commands.cpp").read_text()
+start = finish.index("void QfnEngine::report_source_counts(")
 opening = finish.index("{", start)
 depth, end = 1, opening + 1
 while depth:
@@ -20,7 +20,7 @@ while depth:
     end += 1
 report = finish[start:end]
 initializers = state.split("Context(context),", 1)[1].split("{}", 1)[0]
-fields = state.split("    const int64_t source_ram_before_runtime;", 1)[1].split("    basalt::prefill::Prefill", 1)[0]
+fields = state.split("    const int64_t source_ram_before_runtime;", 1)[1].split("    using Context::o;", 1)[0]
 fields = "const int64_t source_ram_before_runtime;" + fields
 
 # Runtime construction follows successful validation and precedes execute(), not just its serving loop.
@@ -29,8 +29,9 @@ assert load.index("if (!step(err))") < load.index("return dispatch(context)")
 dispatch = (MODEL / "load/dispatch.cpp").read_text()
 assert "serve::run(" in dispatch
 commands = (MODEL / "serve/qfn_commands.cpp").read_text()
-assert commands.index("QfnRuntime runtime(context)") < commands.index("runtime.execute()")
-assert "runtime_.report_source_counts(req_hits);" in finish[:start]
+assert commands.index("QfnEngine engine(context)") < commands.index("engine.serve()")
+assert "report_expert_source_counts(dc.hits)" in (ROOT / "src/program/serve/session_engine.cpp").read_text()
+assert "report_expert_source_counts(sl.sum_hits + lc.hits)" in (ROOT / "src/program/serve/batch_round.cpp").read_text()
 # The check still compares the GPU bytes with the source after the load pass.
 cache = (MODEL / "load/cache_fill.cpp").read_text()
 assert "xcache.verify_slot(" in cache and "srcp->blob(profile[0].first, profile[0].second)" in cache
@@ -52,10 +53,10 @@ struct Source {
     int64_t exchanges() const { return 0; }
 };
 struct Context { Source& src; Source* srcp; };
-struct QfnRuntime {
+struct QfnEngine {
     Source& src;
     Source* srcp;
-    explicit QfnRuntime(Context& context) : src(context.src), srcp(context.srcp),
+    explicit QfnEngine(Context& context) : src(context.src), srcp(context.srcp),
 ''' + initializers + " {}\n" + fields + "};\n" + report + r'''
 int main(int argc, char** argv) {
     if (argc != 2) return 1;
@@ -66,7 +67,7 @@ int main(int argc, char** argv) {
     if (mode == 2) { s.bytes = 2764816; s.ready = false; }
     const Source baseline = s;
     Context ctx{s, &s};
-    QfnRuntime runtime(ctx);
+    QfnEngine runtime(ctx);
     runtime.report_source_counts(7);
     // Mode 2 models pre-planning mapped lookups/copies without complement lookup counts.
     s.ram += 3; s.files += mode == 2 ? 0 : 2; s.bytes += 5529632;

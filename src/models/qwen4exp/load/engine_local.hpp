@@ -3,6 +3,9 @@
 #pragma once
 
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "prompt_stage_device.hpp"
+#include "basalt/log.hpp"
+#include <cstdlib>
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
@@ -20,6 +23,7 @@
 #include <cuda_runtime.h>
 
 #include "basalt/core/expert_cache.hpp"
+#include "basalt/models/qwen4exp/decode/kv_arena.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/models/qwen4exp/decode/expert_dispatch.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
@@ -29,7 +33,6 @@
 #include "basalt/core/spin_wait.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
 #include "basalt/core/staged_copy.hpp"
-#include "basalt/core/on_device.hpp"
 #include "basalt/models/qwen4exp/kernels/mrope.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/core/weights.hpp"
@@ -141,6 +144,7 @@ struct SlotDelete {
     bool own = true;
     int dev = -1;
     void* buf = nullptr;
+    basalt::core::KvArena* arena = nullptr;   ///< a slot whose state is backed on demand: its range
     void operator()(basalt::core::SessionState* p) const {
         if (!own || p == nullptr) return;
         const basalt::core::OnDevice on(dev);
@@ -148,6 +152,7 @@ struct SlotDelete {
         delete[] p->qsa_states;
         p->qsa_states = nullptr;
         if (buf != nullptr) cudaFree(buf);
+        delete arena;
         delete p;
     }
 };
@@ -159,6 +164,8 @@ struct GpuStage {
     double pcie_frac = 0.0;
     basalt::core::WeightTable wt;
     basalt::core::NativeDense dense;
+    void* i8 = nullptr;                                  ///< its layers' int8 projections (DenseI8)
+    void* i8_q8_1 = nullptr;                             ///< their decode activation scratch
     basalt::core::NativeHead head;
     basalt::core::SessionState ss;
     cudaStream_t stream = nullptr;
@@ -173,6 +180,17 @@ struct GpuStage {
     bool adapt_live = false;                             ///< swaps of this request are in flight on it
     int32_t* mrope = nullptr;                            ///< --vision: the image-position table on its device
 };
+struct PromptStageCudaOps {
+    int get_device(int& d) { return cudaGetDevice(&d); }
+    int set_device(int d) { return cudaSetDevice(d); }
+    int synchronize() { return cudaDeviceSynchronize(); }
+    const char* describe(int code) { return cudaGetErrorString((cudaError_t) code); }
+    [[noreturn]] void fail_closed(const std::string& error) {
+        basalt::log::error("basalt generate", "%s; device state untrusted", error.c_str());
+        std::exit(1);
+    }
+};
+
 /// One stage of a prompt-time layer split over the expert tier cards: for a long prompt the main card reads layers
 /// [0, b1) of every chunk and hands the chunk on, each tier card's stage reads the next block of layers of it while the
 /// cards before read the next chunks, and the main card reads the last chunk's later layers itself once the stages have
@@ -183,15 +201,18 @@ struct PromptStage {
     PromptStage(const PromptStage&) = delete;
     PromptStage& operator=(const PromptStage&) = delete;
     ~PromptStage() {
-        if (mrope == nullptr) return;
-        const basalt::core::OnDevice on(dev);
-        (void) cudaDeviceSynchronize();
-        if (basalt::kernels::mrope_table() == mrope) basalt::kernels::mrope_table_set(nullptr);
-        (void) cudaFree(mrope);
+        struct Ops : PromptStageCudaOps {
+            void reset(PromptStage& st) { st.sp.reset(); }
+            int clear(PromptStage& st) {
+                return basalt::kernels::mrope_table_release(st.dev, st.mrope) ? cudaSuccess : cudaErrorInvalidDevice;
+            }
+            int free(PromptStage& st) { return cudaFree(st.mrope); }
+        } ops;
+        release_prompt_stage_positions(*this, ops);
     }
-    int dev = -1;
     int32_t* mrope = nullptr;             ///< stable storage outside the expert-slot loan
     int64_t mrope_cells = 0;
+    int dev = -1;
     size_t tier_at = 0;                   ///< its tier among the expert tiers (0: the first)
     basalt::core::PeerExperts* tier = nullptr;
     double link_gbps = 0;                 ///< its card's probed host->device link
@@ -201,8 +222,8 @@ struct PromptStage {
     uint64_t pool = 0;                    ///< its arena's bytes
     basalt::core::WeightTable wt;         ///< its rows point into the lent slots, where the image is copied
     basalt::core::NativeDense dense;      ///< its native projections' rows (in the image) and their scratch
-    uint8_t* image = nullptr;             ///< pinned: the weights' bytes, the arena then the native blocks
-    uint64_t arena_bytes = 0, image_bytes = 0;
+    uint8_t* image = nullptr;             ///< pinned: the weights' bytes, the arena, the int8 then the native blocks
+    uint64_t arena_bytes = 0, i8_bytes = 0, image_bytes = 0;
     basalt::core::SessionState ss;        ///< carved per prompt in the lent slots
     basalt::prefill::Prefill sp;
     cudaStream_t stream = nullptr;

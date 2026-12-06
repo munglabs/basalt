@@ -6,10 +6,12 @@
 
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/core/progress.hpp"
+#include "basalt/core/device.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/model/adapter.hpp"
 #include "models/inkling2/copy_heat.hpp"
 #include "basalt/model/peer_hooks.hpp"
+#include "basalt/prefill/peer_share.hpp"
 #include "basalt/model/split_hooks.hpp"
 #include "models/inkling2/dspark.hpp"   // DSPARK HOOK
 #include "models/inkling2/pack.hpp"
@@ -34,6 +36,7 @@ constexpr int kStreams = 4;
 
 struct LayerWeights {
     uint8_t* proj = nullptr;                 ///< Q8_0 planes [kProj][n_embd] codes then fp16 scales (wgemm::q8_planes)
+    uint16_t* proj_bf16 = nullptr;           ///< BF16 [kProj][n_embd], a pack converted with --trunk bf16 (decode)
     uint8_t* out = nullptr;                  ///< Q8_0 planes [n_embd][3072] codes then fp16 scales (wgemm::q8_planes)
     uint16_t* proj_q_sc_t = nullptr;         ///< coalesced [n_embd/32][ld(kProjQ)] fp16 scales for prefill::q8
     uint16_t* proj_k_sc_t = nullptr;         ///< coalesced [n_embd/32][ld(kProjKV)] fp16 scales for prefill::q8
@@ -127,6 +130,10 @@ public:
     /// blob table entries point at the copies. A map the card refuses reads the card again, and copies go back, the lowest
     /// ranked first, until `keep_free` is free. Bytes copied.
     uint64_t promote(uint64_t keep_free);
+    /// The bytes beyond the counted room that every RAM expert needs to be on the card with `keep_free` still free (a
+    /// grow's bytes in it: what the grow would send back); 0 when that fits or none may come back (a lend, a retired
+    /// range, a wedge).
+    uint64_t copy_room_wanted(uint64_t keep_free) const;
     /// One warning when the last promote found less free memory than counted: placement then follows a fresh reading of
     /// the card, not the requests alone.
     void note_shortage(const std::string& where);
@@ -163,6 +170,15 @@ public:
     }
     bool wedged() const { return wedged_; }
     uint64_t held_free(uint64_t base) const { return std::max(spare_ ? spare_ : base, reserve_); }
+    /// The counted free VRAM a cache grow and a promote aim to leave without --vram-reserve-mib (plan_charge.hpp
+    /// elastic_keep: a target from estimates, not a bound).
+    uint64_t elastic_keep() const { return elastic_keep_; }
+    /// The slots holding a conversation (backed positions); without --vram-reserve-mib each one past the first counts its
+    /// window graphs at their cap as placement-counted memory while it holds one (elastic_keep counts one slot's), so the
+    /// keep is the one-slot keep however many slots the start made.
+    int& slots_holding() { return slots_holding_; }
+    /// --vram-reserve-mib was given: the copies leave it (and the late room) in place of elastic_keep.
+    bool spare_given() const { return spare_ != 0; }
     /// The card's free bytes as placement counts them: read when the copies are first placed, at a VRAM resize and at a
     /// wake, and moved by every map and release of the copies and the sessions' caches (account). What else allocates
     /// (kernels, graphs) is left to the spare and the late room. Placement reads this, never a fresh query, so it follows
@@ -202,9 +218,10 @@ public:
     int64_t loaned() const { return (int64_t) loan_list_.size(); }
     /// A prompt chunk's staging of layer l's RAM experts into their slots: each from its card copy while the elastic spill
     /// holds one, from RAM otherwise, a run of adjacent slots with no copy in one copy (spill.hpp stage_plan). `want`
-    /// [slot]: only the slots set (null: every one). `with_peer`: the second card's experts' slots too, from their card
-    /// copies (all_copied). `from_copies` false: every one from RAM (a read beside decode windows, whose grows may move the
-    /// copies meanwhile). False when a copy could not be queued.
+    /// [slot]: only the slots set (null: every one). `with_peer`: the layer's whole spill window - the RAM experts' slots
+    /// and the second card's slots - rather than only the RAM experts' slots, so the caller can stage the untaken run from
+    /// the arena. `from_copies` false: every one from RAM (a read beside decode windows, whose grows may move the
+    /// copies meanwhile); when true, the copies are the copy source. False when a copy could not be queued.
     bool stage(int l, const uint8_t* want, void* stream, bool with_peer, bool from_copies) const;
     /// Every expert of layer l that left the card has a copy on it again (the elastic spill): the layer runs on the main card alone.
     bool all_copied(int l) const { return !layer_copies_.empty() && layers_[(size_t) l].n_spill > 0 && layer_copies_[(size_t) l] >= layers_[(size_t) l].n_spill; }
@@ -214,7 +231,7 @@ public:
     /// gpu-mode peer (docs/architecture/multi-gpu.md): the experts that spilled from the main card and the second card holds in
     /// its VRAM, the hottest first as far as its room goes. The main card runs every layer; a decode window's pairs on
     /// these experts go to the card from the CPU experts' doorbell thread (cpu_experts.hpp), a prompt chunk's rows go to
-    /// it layer by layer (prompt.cpp) and its partial sums come back. They have no RAM copy and no staging.
+    /// it layer by layer (prompt.cpp) and its partial sums come back. Decode never reads a host copy of them: the peer prefill arena holds host copies of peer-held experts only for the layers it filled, and only for prefill.
     core::PeerExperts* peer_experts() const { return peer_.get(); }
     int peer_device() const { return peer_ ? peer_->device() : -1; }
     bool peer_held(int l, int e) const { return !peer_slot_.empty() && peer_slot_[(size_t) l * geo().n_expert + e] >= 0; }
@@ -227,8 +244,15 @@ public:
     uint8_t* peer_base(int l) const { return peer_->slot_ptr(peer_first_[(size_t) l]); }
     uint64_t peer_stride(int l) const { return (layers_[(size_t) l].expert_stride + 255) / 256 * 256; }
     const int32_t* peer_map(int l) const { return peer_map_[(size_t) l]; }
-    /// The layer's experts in RAM that a prompt chunk stages and the CPU computes (the spilled ones less the second card's).
-    int ram_n(int l) const { return layers_[(size_t) l].n_spill - peer_n(l); }
+    /// The layer's CPU-held experts: the spill slots less the second card's, what a prompt chunk stages and the CPU computes.
+    /// Reads `spill_`, not `layers_`: the layer weights are filled by `load_experts`, which runs after the peer prefill arena's verdict.
+    int ram_n(int l) const { return spill_.n_spill[(size_t) l] - peer_n(l); }
+    /// gpu-mode peer arena: the load-time verdict, routing-free — bit l of `arena_layer_` marks the layer the peer prefill arena holds
+    /// (the arena is allocated and zeroed for the spill slots and the peer's blobs load straight to the peer card, so
+    /// capacity holds by construction; the price decides per chunk, the take being a chunk's answer).
+    bool layer_arena(int l) const { return (arena_layer_ >> l) & 1ull; }
+    /// The two cards' rates priced for the price, from core::device_rates() (a peer's 0 without a second card).
+    prefill::ShareRates peer_rates() const;
     /// Expert e of layer l's blob in RAM when the CPU computes it (it spilled and has no card copy; its blob table entry is
     /// 0), else null (cpu_experts.hpp).
     const uint8_t* ram_blob(int l, int e) const;
@@ -250,6 +274,8 @@ public:
     bool give_room(uint64_t bytes) noexcept;
 
 private:
+    /// true when the pack carries the fused projections in BF16 (converter --trunk bf16)
+    bool pack_trunk_bf16() const;
     float* small(const std::string& name, uint64_t floats, core::LoadPlan& reads, int file, std::string& err,
                  float* dst = nullptr);
     uint16_t* small_bf16(const std::string& name, uint64_t values, core::LoadPlan& reads, int file, std::string& err,
@@ -286,6 +312,7 @@ private:
     int device_ = 0, fd_ = -1;
     int ldev_ = 0;                           ///< the card the weights being planned load to
     bool fp8_ = false, int8_ = false, nvfp4_ = false;
+    bool trunk_bf16_ = false;                ///< the pack's fused projections are BF16 (converter --trunk bf16)
     int64_t ctx_ = kDefaultContext;
     core::SharedKvPool kv_pool_[2];
     std::recursive_mutex placement_mu_;
@@ -303,15 +330,17 @@ private:
     std::vector<Range> ranges_;
     std::vector<unsigned long long> staging_;   ///< granule-sized pieces (the driver maps whole allocations only)
     uint8_t* spill_host_ = nullptr;
+    std::vector<uint8_t*> spill_arena_;   ///< [layer] the layer's pinned arena (spill_host_ + its offset, null without a spill)
     // the elastic spill: the RAM experts the most routed first, each one's card copy (null: none)
     bool has_spill_ = false;
     uint64_t reserve_ = 0;
     uint64_t spare_ = 0;   ///< --vram-reserve-mib: the free VRAM the copies leave (0: each step's own default)
+    uint64_t elastic_keep_ = 0;   ///< elastic_keep(), set by plan
+    int slots_holding_ = 0;       ///< slots_holding()
     bool lent_ = false;
     bool wedged_ = false;
     bool loaded_ = false;          ///< attach finished: settle_start may run
     bool start_settled_ = false;   ///< settle_start succeeded
-    std::vector<std::pair<int32_t, int32_t>> spill_order_;
     std::vector<void*> copy_;
     CopyHeat heat_;
     std::vector<size_t> copy_slots_;   ///< the paid copies' pairs in range order
@@ -377,6 +406,22 @@ private:
     std::vector<int32_t*> peer_map_;         ///< [layer] device array on that card: expert -> its index in the layer's run, or -1
     std::vector<std::pair<int, void*>> peer_bufs_;   ///< (device, allocation) of the maps
     uint64_t peer_bytes_ = 0;
+    uint64_t arena_layer_ = 0;            ///< the per-layer peer prefill arena verdict, bit l for layer l (the layout gate)
+    mutable core::DeviceRates main_rates_;    ///< the main card's rates, read once (peer_rates)
+    mutable core::DeviceRates peer_rates_cached_;   ///< the second card's, read once beside it
+    mutable bool rates_loaded_ = false;       ///< the two rates were read
+    mutable bool rates_warned_ = false;   ///< the rates-could-not-be-read line already printed
+    /// The layout gate's two live arms — no spill, no peer experts: arm the layers that keep their second-card
+    /// experts in the arena. Once at load, routing-free. Sets the provisional arena_layer_ verdict; the fill
+    /// (fill_prefill_arena()) clears the bit again for any layer it cannot hold.
+    void compute_prefill_arena_();
+    /// gpu-mode peer arena: fill the arena's peer-held slots once at load. Per layer the verdict took, per peer-held
+    /// expert, the arena slot `(slot - keep) * expert_stride` is filled from the second card's blob at
+    /// `peer_base(l) + j * peer_stride(l)`. A failed copy warns at most once per layer and never refuses the load;
+    /// the line it prints is the peer prefill arena's start line (how many experts, how much arena, and that prompts run them
+    /// on the main card).
+    void fill_prefill_arena();
+    bool arena_filled_ = false;      ///< the fill already ran (idempotent)
     double lend_ms_ = 0;
 };
 

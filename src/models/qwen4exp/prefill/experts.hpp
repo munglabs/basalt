@@ -15,6 +15,7 @@
 #include "basalt/prefill/moe_fp4.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include <vector>
+#include <string>
 #include <future>
 
 namespace basalt::prefill {
@@ -131,6 +132,7 @@ struct Prefill::Run::Chunk::Experts::Group {
     bool compute_fp4(size_t j, const uint8_t* blob_dev, int slot);
     bool compute_mmq(size_t j, const uint8_t* blob_dev, int slot);
     bool compute_fp16(size_t j, const uint8_t* blob_dev, int slot);
+    const uint8_t* resident_blob(size_t j);
     bool walk();
     void wait_issued(size_t k) { experts.wait_issued(k); }
     void give_back(size_t upto) { experts.give_back(upto); }
@@ -216,9 +218,9 @@ struct Prefill::Run::Chunk::Experts::Group {
     int64_t rows_local = T * K, rows_peer = 0;
     std::vector<int32_t> order, order_peer;
     // a gate/up slot (gate rows, then up rows) and the gate's bytes in it; mmq_gub - mmq_gb or less are the up's
-    const size_t mmq_gub = use_mmq ? mmq::gu_slot_bytes(mmq_gt, mmq_ut, 640, N) : 0;
-    const size_t mmq_gb = use_mmq ? mmq::matrix_bytes(mmq_gt, 640, N) : 0, mmq_ub = use_mmq ? mmq::matrix_bytes(mmq_ut, 640, N) : 0;
-    const size_t mmq_db = use_mmq ? mmq::matrix_bytes(mmq_dt, N, 640) : 0;
+    const size_t mmq_gub = use_mmq ? mmq::gu_slot_bytes(mmq_gt, mmq_ut, FF, N) : 0;
+    const size_t mmq_gb = use_mmq ? mmq::matrix_bytes(mmq_gt, FF, N) : 0, mmq_ub = use_mmq ? mmq::matrix_bytes(mmq_ut, FF, N) : 0;
+    const size_t mmq_db = use_mmq ? mmq::matrix_bytes(mmq_dt, N, FF) : 0;
     int stage_next = 0;
     std::vector<int> stage_of, job_of;
     Chunk::StagerDone stager_done{nullptr};
@@ -229,6 +231,12 @@ struct Prefill::Run::Chunk::Experts::Group {
     // (`flush`), so no more than a group's entries are ever held back from the issuer.
     const bool group_gather = stream_all && use_mmq && lay.native &&
                               MMQ_GROUP <= mmq::kGatherGroupMax;
+    // The staged and resident walk's MMQ groups read their experts in place, through a table of matrix pointers
+    // (mmq::point_group), where no product reads a byte past a matrix's last row; a slot of the staging ring is given
+    // back after the group's down product.
+    const bool in_place = use_mmq && !fp4_l && !stream_all && lay.native && MMQ_GROUP <= mmq::kGatherGroupMax &&
+                          mmq::read_past_bytes(mmq_gt, N) == 0 && mmq::read_past_bytes(mmq_ut, N) == 0 &&
+                          mmq::read_past_bytes(mmq_dt, FF) == 0;
     mmq::GatherGroup gg;
     int gg_slots[MMQ_GROUP];
     int gg_nslots = 0;   // ring slots gathered by the next flush

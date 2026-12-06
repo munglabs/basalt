@@ -77,6 +77,16 @@ int mrope_dev() {
 }
 }  // namespace
 void mrope_table_set(const int32_t* device_table) { mrope_tab[mrope_dev()].store(device_table, std::memory_order_relaxed); }
+bool mrope_table_set(int device, const int32_t* device_table) {
+    if (device < 0 || device >= kMropeDevices) return false;
+    mrope_tab[device].store(device_table, std::memory_order_relaxed);
+    return true;
+}
+bool mrope_table_release(int device, const int32_t* device_table) {
+    if (device < 0 || device >= kMropeDevices) return false;
+    mrope_tab[device].compare_exchange_strong(device_table, nullptr, std::memory_order_relaxed);
+    return true;
+}
 const int32_t* mrope_table() { return mrope_tab[mrope_dev()].load(std::memory_order_relaxed); }
 namespace {
 // The float64 angle table of each device, set at session init (before any graph is captured)
