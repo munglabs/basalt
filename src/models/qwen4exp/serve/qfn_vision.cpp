@@ -132,15 +132,15 @@ SplitPositions QfnEngine::vis_peer_select(int b, int64_t begin, int64_t end, std
 // the prompt path's rope kernels read the slot's rows as their table, until vis_unselect.  A shift (a negative offset)
 // starts the table before the identity rows, but a read takes text cells past the slot's pictures only, and those
 // pictures hold at least as many cells as the shift takes away, so no cell reads before the table's start.
-void QfnEngine::vis_select(int b) {
-    const int64_t off = (int64_t) vis_rope_offset(b) * 3;
+void QfnEngine::vis_table_shift(int32_t off) {
+    const int64_t shift = (int64_t) off * 3;
     {
         const basalt::core::OnDevice on0(0);
-        basalt::kernels::mrope_table_set(d_mrope + off);
+        basalt::kernels::mrope_table_set(d_mrope + shift);
     }
     for (auto& st : stages) {
         const basalt::core::OnDevice on(st->dev);
-        basalt::kernels::mrope_table_set(st->mrope + off);
+        basalt::kernels::mrope_table_set(st->mrope + shift);
     }
 }
 
@@ -149,15 +149,15 @@ void QfnEngine::vis_peer_unselect() noexcept {
     split_clear_positions(pstages, ops);
 }
 
+void QfnEngine::vis_select(int b) {
+    const int32_t off = vis_rope_offset(b);
+    vis_table_shift(off);
+    vis_sel_off_ = off;
+}
+
 void QfnEngine::vis_unselect() {
-    {
-        const basalt::core::OnDevice on0(0);
-        basalt::kernels::mrope_table_set(d_mrope);
-    }
-    for (auto& st : stages) {
-        const basalt::core::OnDevice on(st->dev);
-        basalt::kernels::mrope_table_set(st->mrope);
-    }
+    vis_table_shift(0);
+    vis_sel_off_ = 0;
 }
 
 // the pictures a running state at `pos` names: those that start before it
@@ -225,7 +225,7 @@ bool QfnEngine::vis_attach(int64_t tokens, std::string& e) {
     if (vis_attached_tokens >= tokens) return true;
     if (vis_attached_tokens > 0) vis_detach();
     ba_join();
-    if (!ver.wait_commit(e)) return false;
+    if (!ver.wait_commit(e) || !finish_loan_return(true, e)) return false;
     apply_pending(true);
     if (!xq_drain()) { e = "an adaptive swap failed"; return false; }
     if (cudaDeviceSynchronize() != cudaSuccess) { e = std::string("device: ") + cudaGetErrorString(cudaGetLastError()); return false; }
@@ -312,7 +312,10 @@ Result QfnSession::encode_image(const uint8_t* data, size_t bytes, std::vector<f
     basalt::vision::Image img;
     std::string err;
     if (!basalt::vision::decode_image(data, bytes, img, err)) return {Status::Error, err};
-    const basalt::vision::Geometry geo = vision_geometry();
+    basalt::vision::Geometry geo = vision_geometry();
+    if (!basalt::vision::cap_image_geometry(geo, e_.o.image_canvas_max_pixels) ||
+        !basalt::vision::cap_image_edge(geo, e_.o.image_canvas_max_edge))
+        return {Status::Error, "qwen4exp: image canvas cap is below the minimum patch grid"};
     const basalt::vision::Size sz = basalt::vision::fit_size(img.w, img.h, geo);
     std::vector<float> planar, patches;
     basalt::vision::normalize_planar(basalt::vision::to_canvas(img, sz), planar);

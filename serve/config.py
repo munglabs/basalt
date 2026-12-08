@@ -23,7 +23,7 @@ CONFIG_PATHS = ("model", "tokenizer", "image-dir")       # relative to the confi
 # a model entry's own, and what it may also inherit from the top-level "engine"; other server options are the server's
 ENTRY_OPTIONS = frozenset({"model", "alias"})
 MODEL_OPTIONS = frozenset({
-    "gpu", "gpu-mode", "gpu-share", "vision", "max-running", "kv-pool", "idle-sleep", "idle-unload", "min-free-vram-mib", "fit-max-tokens",
+    "gpu", "gpu-mode", "gpu-share", "vision", "vision-exe", "max-running", "kv-pool", "idle-sleep", "idle-unload", "min-free-vram-mib", "fit-max-tokens",
     "grammar", "reasoning-effort", "reasoning-budget-tokens", "thinking-loop-tokens", "answer-room", "temperature", "top-p", "top-k", "min-p",
     "presence-penalty", "frequency-penalty", "repetition-penalty", "penalty-last-n", "seed", "video-max-tokens"})
 GRAMMAR_DEFAULT = True                      # the `grammar` option when neither the file nor the command line sets it
@@ -105,6 +105,7 @@ class ModelEntry:
     argv: list[str] = field(default_factory=list)
     shared_words: list[str] = field(default_factory=list)
     own_words: list[str] = field(default_factory=list)
+    vision_exe: str | None = None
 
 
 @dataclass
@@ -122,6 +123,10 @@ def option_words(where: str, key, value, act, here: Path) -> list[str]:
             return ["--vision", vision_mode(value)]
         except ValueError as e:
             raise ValueError(f"{where}.{key}: {e}") from None
+    if name == "vision-exe":                           # custom vision executable path: a string, so the error names the key
+        if not isinstance(value, str):
+            raise ValueError(f"{where}.{key}: expected a string path")
+        return [flag, value]
     if name == "answer-room":                          # auto, or a whole number of tokens as a number or a string
         if isinstance(value, bool) or not isinstance(value, (str, int)):
             raise ValueError(f'{where}.{key}: "auto" or a whole number of tokens (0 = none), not {value!r}')
@@ -155,6 +160,12 @@ def config_name(key) -> str:
     return str(key).strip().lower().replace("_", "-").removeprefix("--")
 
 
+def config_dir(path: str) -> Path:
+    """The directory a config file's relative paths resolve against: where the file is named, not where a symlink's
+    target lives. A config that is itself a symlink (a Hugging Face cache snapshot, say) finds the files beside it."""
+    return Path(os.path.abspath(path)).parent
+
+
 def read_config(path: str) -> dict:
     """The file's object, of this format and version; ValueError for anything else."""
     try:
@@ -172,7 +183,7 @@ def read_config(path: str) -> dict:
     if version > CONFIG_VERSION:
         raise ValueError(f"this is a v{version} config; this Basalt reads v{CONFIG_VERSION}")
     if version < CONFIG_VERSION or "models" not in raw or "v" in raw:
-        old = Path(path).resolve()
+        old = Path(os.path.abspath(path))
         new = old.with_name(f"{old.stem}.v{CONFIG_VERSION}{old.suffix}")
         raise ValueError(f"Basalt requires v{CONFIG_VERSION} config, please upgrade: "
                          f"python3 {ROOT / 'tools/migrations/config_v1_to_v2.py'} {old} -o {new}")
@@ -198,7 +209,7 @@ def load_config_file(path: str, ap: argparse.ArgumentParser) -> ConfigFile:
         for key in section:
             if re.sub(r"[^a-z]", "", str(key).lower()).startswith("apikey"):
                 raise ValueError("api-key can't be set in a config file; pass --api-key on the command line")
-    here = Path(path).resolve().parent
+    here = config_dir(path)
     known = server_options(ap)
     server_argv: list[str] = []
     for key, value in server.items():
@@ -241,7 +252,10 @@ def load_config_file(path: str, ap: argparse.ArgumentParser) -> ConfigFile:
         argv += [w for words in entry_model.values() for w in words]
         s_words = [w for k, words in shared_engine.items() if k not in entry_engine for w in words]
         own_words = [w for words in entry_engine.values() for w in words]
-        models.append(ModelEntry(str(here / os.path.expanduser(entry["model"])), argv, s_words, own_words))
+        vision_exe = entry.get("vision-exe") or entry.get("vision_exe")
+        if vision_exe is not None and not isinstance(vision_exe, str):
+            raise ValueError(f'{where}.vision-exe: expected a string path')
+        models.append(ModelEntry(str(here / os.path.expanduser(entry["model"])), argv, s_words, own_words, vision_exe))
     return ConfigFile(server_argv, models)
 
 
@@ -598,6 +612,28 @@ def video_tokens(text: str) -> int:
     return n
 
 
+def max_image_pixels(text: str) -> int:
+    """argparse type: the pixel budget one image may have before the server scales it down, a whole number >= 1."""
+    try:
+        n = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"expected a whole number of pixels, not {text!r}") from None
+    if not 65536 <= n <= (1 << 63) - 1:
+        raise argparse.ArgumentTypeError(f"expected pixels from 65536 to 9223372036854775807, not {n}")
+    return n
+
+
+def max_image_edge(text: str) -> int:
+    """argparse type: the most pixels one side of an image's canvas may have, a whole number >= 256."""
+    try:
+        n = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"expected a whole number of pixels, not {text!r}") from None
+    if not 256 <= n <= (1 << 63) - 1:
+        raise argparse.ArgumentTypeError(f"expected an edge from 256 to 9223372036854775807, not {n}")
+    return n
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
                                  allow_abbrev=False)
@@ -608,9 +644,10 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--alias", help="the model name the API reports (default: the name stored in the model file)")
     ap.add_argument("--max-running", type=running_count, metavar="N",
                     help="the most requests that run at once, "
-                         f"1..{RUNNING_MAX} (default: the model's most); the rest queue and are admitted as the pool has "
-                         "room, beside one conversation of the whole --max-context that the pool always holds. With "
-                         "--no-kv-pool: the slots, each with the whole context's cache. A model of one slot refuses it")
+                         f"1..{RUNNING_MAX} (default 1); the rest queue and are admitted as the pool has room, beside one "
+                         "conversation of the whole --max-context that the pool always holds. The batch windows are sized "
+                         "for N at start, so more costs more memory. With --no-kv-pool: the slots, each with the whole "
+                         "context's cache. A model of one slot refuses it")
     ap.add_argument("--kv-pool", action=argparse.BooleanOptionalAction, default=True,
                     help="back every slot's KV cells from one pool as its conversation grows (on by default, for a model "
                          "that has one); --no-kv-pool gives each slot its own KV for the whole --max-context, fixed at "
@@ -624,6 +661,9 @@ def build_parser() -> argparse.ArgumentParser:
                     help="image input: off (default), dynamic (inside the engine: it borrows expert-cache slots "
                          "on the main GPU while it reads an image, no standing VRAM), cpu (no VRAM, slow) or a "
                          "GPU number, as nvidia-smi numbers them: the encoder sidecar, always on that card")
+    ap.add_argument("--vision-exe", metavar="PATH",
+                    help="custom path to the basalt-vision executable for a sidecar --vision (cpu or a GPU number); "
+                         "default: basalt-vision beside the engine binary")
     ap.add_argument("--image-url-host", action="append", default=[], metavar="HOST[:PORT]", type=image_url_host,
                     help="let requests from other machines name http(s) image URLs on exactly this host (repeatable; "
                          "without a port, 80 and 443). A name must resolve to public addresses; an IP address is "
@@ -635,6 +675,12 @@ def build_parser() -> argparse.ArgumentParser:
                     help="treat requests from this machine as remote too, so they get only data: URLs and what "
                          "--image-url-host and --image-dir allow. For a server behind anything on this machine that "
                          "forwards other people's requests")
+    ap.add_argument("--max-image-pixels", type=max_image_pixels, default=None, metavar="N",
+                    help="Qwen4 final image canvas pixel cap (minimum 65536), rounded down to 32x32 cells; "
+                         "requires Qwen4 vision. Video is unaffected; the separate source decode limit still applies")
+    ap.add_argument("--max-image-edge", type=max_image_edge, default=None, metavar="N",
+                    help="Qwen4 final image canvas per-side pixel cap (minimum 256), rounded down to 32x32 cells; "
+                         "requires Qwen4 vision. Video is unaffected; the separate source decode limit still applies")
     ap.add_argument("--host", default="127.0.0.1",
                     help="the address to listen on: 127.0.0.1 = this PC only (the default), 0.0.0.0 = also other "
                          "devices on your network (give --api-key)")

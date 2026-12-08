@@ -44,7 +44,7 @@ from serve.engine.mock import MockEngine  # noqa: E402
 from serve.engine.process import ProcessEngine  # noqa: E402
 from serve.engine.vision import (EngineVision, Vision, check_gpu, child_env, engine_args, flag_refused, gpu_card_name,  # noqa: E402
                                  VIDEO_MAX_TOKENS, gpu_text, gpus_in_play, model_plan, vision_card, vision_env, vision_item)
-from serve.models import dialect_for  # noqa: E402
+from serve.models import dialect_for, supports_image_canvas_limits  # noqa: E402
 from serve.handler import Server, serve  # noqa: E402
 from serve.security import (LOOPBACK_NAMES, allowed_hosts_of, api_key_from_file, api_key_of,  # noqa: E402
                             exposed_without_key, lan_addresses, origins_of)
@@ -226,6 +226,27 @@ def plan_of(a, file_engine: list[str], cli_engine: list[str]):
         return e
 
 
+def configure_image_canvas(cfg: dict, pixels: int | None, edge: int | None, known) -> None:
+    """Wire supported canvas caps to the engine and, when used, the sidecar."""
+    canvas_flags = ("--image-canvas-max-pixels", "--image-canvas-max-edge")
+    if any(word == f or word.startswith(f + "=") for word in cfg.get("args", []) for f in canvas_flags):
+        raise ModelError("use --max-image-pixels and --max-image-edge with the server, not the engine's image canvas flags")
+    if pixels is None and edge is None:
+        return
+    if not supports_image_canvas_limits(cfg.get("arch")) or not cfg.get("vision"):
+        raise ModelError("--max-image-pixels and --max-image-edge require a supported model with vision enabled")
+    if pixels is not None:
+        if known is None or "--image-canvas-max-pixels" not in known:
+            raise ModelError("the engine does not support --image-canvas-max-pixels; rebuild it")
+        cfg["args"] += ["--image-canvas-max-pixels", str(pixels)]
+        cfg["vision"]["image_canvas_max_pixels"] = pixels
+    if edge is not None:
+        if known is None or "--image-canvas-max-edge" not in known:
+            raise ModelError("the engine does not support --image-canvas-max-edge; rebuild it")
+        cfg["args"] += ["--image-canvas-max-edge", str(edge)]
+        cfg["vision"]["image_canvas_max_edge"] = edge
+
+
 def check_model(a, file_engine: list[str], cli_engine: list[str], used_argv: list[str], known, plan) -> dict:
     """What one configured model's file and flags imply, by the engine's own rules and without loading anything: its
     `plan` (plan_of) is the engine's answer. ModelError for what keeps the model from starting."""
@@ -242,7 +263,8 @@ def check_model(a, file_engine: list[str], cli_engine: list[str], used_argv: lis
         mode = a.vision
         spec = modelfile.ModelSpec(a.model, alias=a.alias, gpu=a.gpu,
                                    vision=False if a.mock_engine or mode == "off" else mode,
-                                   engine_words=tuple(file_engine + cli_engine))
+                                   engine_words=tuple(file_engine + cli_engine),
+                                   vision_exe=a.vision_exe)
         try:
             cfg.update(modelfile.model_config(spec, a.engine_bin))
         except (OSError, ValueError, KeyError) as e:
@@ -270,6 +292,7 @@ def check_model(a, file_engine: list[str], cli_engine: list[str], used_argv: lis
                 for flag, value in (("--gpu-mode", gpu_text(a.gpu_mode)), ("--gpu-share", gpu_text(a.gpu_share))):
                     if value:
                         cfg["args"] += [flag, value]
+    configure_image_canvas(cfg, a.max_image_pixels, a.max_image_edge, known)
     for flag in a.skipped:
         lines.append(tagged("engine", f"{flag[2:]} from the top level: this model has no such flag, skipped"))
     cfg["items"] = start_items(file_engine, cli_engine,
@@ -285,6 +308,11 @@ def check_model(a, file_engine: list[str], cli_engine: list[str], used_argv: lis
 TOKENIZER_NEEDED = ("vocab.json", "merges.txt", "token_type.json")
 
 
+def merge_lines(raw: bytes) -> list[str]:
+    """The merges of a model file's merges.txt, one per line; a file written with CRLF reads like one written with LF."""
+    return raw.decode("utf-8").replace("\r\n", "\n").split("\n")
+
+
 def tokenizer_of(files: dict):
     """The tokenizer the files describe: the byte one for none."""
     if "vocab.json" not in files:
@@ -294,7 +322,7 @@ def tokenizer_of(files: dict):
     tokens = [None] * len(vocab)
     for t, i in vocab.items():
         tokens[i] = t
-    merges = files["merges.txt"].decode("utf-8").split("\n")
+    merges = merge_lines(files["merges.txt"])
     types = json.loads(files["token_type.json"])
     pre = json.loads(files["tokenizer.json"].decode("utf-8")).get("pre", "qwen35") if "tokenizer.json" in files else "qwen35"
     return ST.Tokenizer(tokens, merges, types, pre=pre)

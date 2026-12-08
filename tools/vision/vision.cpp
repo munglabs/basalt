@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
+#include <charconv>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -61,7 +62,9 @@ const char* const kUsage =
     "  reads the projector in place from the model file's vision/mmproj section;\n"
     "  reads \"ENC <image> <output>\" lines on stdin and writes each image's embeddings to <output>,\n"
     "  and \"ENCV <video> <output> [fps=F] [max_frames=N] [max_tokens=N]\" lines, one record per group;\n"
-    "  --gpu runs the encoder on the GPU, else on the CPU\n";
+    "  --gpu runs the encoder on the GPU, else on the CPU\n"
+    "  --image-canvas-max-pixels N caps image canvas pixels (minimum 65536); video is unchanged\n"
+    "  --image-canvas-max-edge N caps each image canvas side in pixels (minimum 256); video is unchanged\n";
 
 }  // namespace
 
@@ -69,6 +72,8 @@ int main(int argc, char** argv) {
     std::string model;
     bool gpu = false;
     int threads = 0, max_tokens = 0;
+    int64_t image_max_pixels = 0;
+    int64_t image_max_edge = 0;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> std::string {
@@ -83,6 +88,22 @@ int main(int argc, char** argv) {
         else if (a == "--gpu") gpu = true;
         else if (a == "--threads") threads = std::atoi(next().c_str());
         else if (a == "--max-tokens") max_tokens = std::atoi(next().c_str());
+        else if (a == "--image-canvas-max-pixels") {
+            const std::string value = next();
+            const auto parsed = std::from_chars(value.data(), value.data() + value.size(), image_max_pixels);
+            if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size() || image_max_pixels < 65536) {
+                std::fprintf(stderr, "--image-canvas-max-pixels needs an integer >= 65536\n");
+                return 2;
+            }
+        }
+        else if (a == "--image-canvas-max-edge") {
+            const std::string value = next();
+            const auto parsed = std::from_chars(value.data(), value.data() + value.size(), image_max_edge);
+            if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size() || image_max_edge < 256) {
+                std::fprintf(stderr, "--image-canvas-max-edge needs an integer >= 256\n");
+                return 2;
+            }
+        }
         else { std::fprintf(stderr, "unknown argument %s\n", a.c_str()); return 2; }
     }
     if (model.empty()) {
@@ -112,6 +133,11 @@ int main(int argc, char** argv) {
     if (!mp.open(file.range("vision/mmproj"), err)) { std::printf("ERR cannot load the vision encoder %s: %s\n", model.c_str(), err.c_str()); std::fflush(stdout); return 1; }
     Geometry geo;
     if (max_tokens > 0) geo.max_tokens = std::max(max_tokens, geo.min_tokens);
+    Geometry image_geo = geo;
+    if (!cap_image_geometry(image_geo, image_max_pixels) || !cap_image_edge(image_geo, image_max_edge)) {
+        std::fprintf(stderr, "image canvas cap is below the minimum patch grid\n");
+        return 2;
+    }
     if (threads <= 0) threads = (int) std::max(1u, std::thread::hardware_concurrency() / 2);
     CpuEncoder cpu;
 #ifdef BASALT_VISION_CUDA
@@ -210,7 +236,7 @@ int main(int argc, char** argv) {
             std::fflush(stdout);
             continue;
         }
-        const Size sz = fit_size(img.w, img.h, geo);
+        const Size sz = fit_size(img.w, img.h, image_geo);
         std::vector<float> planar, patches, out;
         normalize_planar(to_canvas(img, sz), planar);
         patchify(planar, sz, geo, patches);

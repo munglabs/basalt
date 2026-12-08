@@ -148,6 +148,40 @@ void test_native_variable_layout() {
     source.close();
 }
 
+void test_mixed_v8_file_source() {
+    using namespace basalt::core;
+    using namespace basalt::kernels::cpu;
+    TempDirectory dir;
+    std::string err;
+    NativeFmt large, small;
+    require(native_fmt(GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ4_NL, 2560, 640, large, err), err);
+    require(native_fmt(GGML_TYPE_IQ2_XS, GGML_TYPE_IQ4_NL, 2560, 640, small, err), err);
+    require(large.bytes > small.bytes, "expected unequal expert sizes");
+    const uint64_t second_layer = large.bytes + small.bytes;
+    const uint64_t total = second_layer + 2 * small.bytes;
+    std::ostringstream text;
+    text << "# experts v8: layer gu_type d_type offset max_blob_bytes up_type (n_expert 2, total " << total << ")\n";
+    text << "0 " << GGML_TYPE_IQ3_XXS << ' ' << GGML_TYPE_IQ4_NL << " 0 " << large.bytes << ' ' << GGML_TYPE_IQ3_XXS << '\n';
+    text << "e 0 0 " << GGML_TYPE_IQ3_XXS << ' ' << GGML_TYPE_IQ4_NL << ' ' << GGML_TYPE_IQ3_XXS << ' ' << large.bytes << '\n';
+    text << "e 0 1 " << GGML_TYPE_IQ2_XS << ' ' << GGML_TYPE_IQ4_NL << ' ' << GGML_TYPE_IQ2_XS << ' ' << small.bytes << '\n';
+    text << "1 " << GGML_TYPE_IQ2_XS << ' ' << GGML_TYPE_IQ4_NL << ' ' << second_layer << ' ' << small.bytes << ' ' << GGML_TYPE_IQ2_XS << '\n';
+    require(expert_layout_load_text(text.str(), 2, 2, err, 2560, 640), err);
+    create_experts(dir.path, total, {{0, 'a'}, {(uint64_t) large.bytes, 'b'}, {second_layer, 'c'}, {second_layer + (uint64_t) small.bytes, 'd'}});
+    FileExpertSource source;
+    require(source.open(FileRange((dir.path / "experts.bin").string()), 2, 2, err), err);
+    require(source.expert_bytes() == total, "mixed layout byte total");
+    const uint64_t offsets[] = {0, (uint64_t) large.bytes, second_layer, second_layer + (uint64_t) small.bytes};
+    for (int i = 0; i < 4; ++i) {
+        int fd = -1;
+        uint64_t off = 0;
+        require(source.file_extent(i / 2, i % 2, fd, off) && off == offsets[i], "mixed file extent");
+        const uint64_t bytes = expert_layout().blob_size(i / 2, i % 2);
+        std::vector<uint8_t> dst((size_t) bytes + 1, 0x55);
+        require(source.copy_blob(i / 2, i % 2, dst.data()) && dst[0] == 'a' + i && dst.back() == 0x55,
+                "mixed source copy size or contents");
+    }
+}
+
 void test_complement_plan() {
     using namespace basalt::core::detail;
     std::vector<uint64_t> offsets;
@@ -644,6 +678,7 @@ int main() {
         test_host_memory();
         test_host_memory_namespaced();
         test_native_variable_layout();
+        test_mixed_v8_file_source();
             std::cout << "file_expert_source_test: PASS\n";
         return 0;
     } catch (const std::exception& error) {

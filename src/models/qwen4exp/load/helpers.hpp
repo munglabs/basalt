@@ -1,5 +1,6 @@
 #pragma once
 
+#include "basalt/core/dma_fail_stop.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "dependencies.hpp"
 
@@ -50,24 +51,27 @@ template <class Swap, class CopyBack, class Wait>
 bool resident_stage_swaps(basalt::core::FileExpertSource& src, const std::vector<int32_t>& host_res, int64_t n_expert,
                           std::vector<Swap>& swaps, CopyBack&& copy_back, Wait&& wait) {
     if (!src.complement_ready() || swaps.empty()) return true;
-    struct Staged { int32_t layer, in, out; int64_t q; };
-    std::vector<Staged> staged;
+    std::vector<basalt::core::FileExpertSource::ExchangeRequest> staged;
     std::vector<Swap> kept;
     kept.reserve(swaps.size());
     for (const Swap& s : swaps) {
         if (!src.has_resident(s.layer, s.in) || src.has_resident(s.layer, s.out)) { kept.push_back(s); continue; }
+        const auto& layout = basalt::kernels::cpu::expert_layout();
+        if (layout.blob_size(s.layer, s.in) != layout.blob_size(s.layer, s.out)) continue;
         const int64_t q = (int64_t) staged.size();
         if (q >= src.exchange_capacity()) continue;
         const int32_t slot = host_res[(size_t) s.layer * (size_t) n_expert + (size_t) s.out];
         if (slot < 0) continue;
-        if (!copy_back(s.layer, slot, src.exchange_buffer(q))) return false;
+        if (!copy_back(s.layer, slot, src.exchange_buffer(q))) {
+            basalt::core::require_dma_drained(wait(), "generation exchange rollback");
+            return false;
+        }
         staged.push_back({s.layer, s.in, s.out, q});
         kept.push_back(s);
     }
     if (!staged.empty()) {
-        if (!wait()) return false;
-        for (const Staged& x : staged)
-            if (!src.stage_exchange(x.layer, x.in, x.out, x.q)) return false;
+        basalt::core::require_dma_drained(wait(), "generation exchange copies");
+        if (!src.stage_exchange_batch(staged)) return false;
     }
     swaps.swap(kept);
     return true;

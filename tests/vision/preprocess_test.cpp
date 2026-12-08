@@ -60,6 +60,135 @@ int main() {
         }
     }
 
+    // Final aligned canvas stays inside the configured budget, including extreme aspect ratios.
+    {
+        const int64_t caps[] = {65536, 65537, 131071, 1048576, 20000000};
+        const Size inputs[] = {{4000, 3000}, {3000, 4000}, {1, 1}, {300000, 20}, {20, 300000}};
+        for (int64_t cap : caps) {
+            Geometry capped{16, 2, 64, 16384};
+            if (!cap_image_geometry(capped, cap)) { ++failures; continue; }
+            for (Size input : inputs) {
+                const Size out = fit_size(input.w, input.h, capped);
+                if (out.w <= 0 || out.h <= 0 || out.w % 32 || out.h % 32 || (int64_t) out.w * out.h > cap) {
+                    std::fprintf(stderr, "FAIL capped canvas %dx%d cap %lld -> %dx%d\n", input.w, input.h,
+                                 (long long) cap, out.w, out.h);
+                    ++failures;
+                }
+            }
+        }
+        Geometry unchanged{16, 2, 64, 16384}, too_small = unchanged;
+        if (!cap_image_geometry(unchanged, 0) || unchanged.max_tokens != 16384 ||
+            cap_image_geometry(too_small, 65535) || too_small.max_tokens != 16384) {
+            std::fprintf(stderr, "FAIL canvas cap default or minimum\n");
+            ++failures;
+        }
+    }
+
+    // A per-side cap keeps every side inside the bound on whole cells, near the model's grid, for square, rectangular
+    // and extreme pictures; 0 retains the default, and a cap the model's minimum cannot fit in as a square is refused.
+    {
+        struct EdgeCase { int w, h, edge, ow, oh; };
+        const EdgeCase cases[] = {
+            {2000, 2000, 1024, 1024, 1024},   // square scaled down to the cap
+            {1000, 1000, 1024, 992, 992},     // square already inside the cap: whole cells, unchanged
+            {1920, 1080, 1024, 1024, 576},    // rectangular: the 16:9 ratio kept on the grid
+            {500, 500, 256, 256, 256},        // square at the smallest allowed cap
+            {300000, 20, 1024, 1024, 64},     // extreme ratio: the cap wins, the model's minimum cells hold
+            {1000, 10, 1024, 1024, 64},       // extreme ratio scaled up from the minimum
+            {67, 47, 256, 256, 256},          // small picture: the minimum enlarges it, the cap squares it
+        };
+        for (const EdgeCase& c : cases) {
+            Geometry g{16, 2, 64, 16384};
+            if (!cap_image_edge(g, c.edge)) {
+                std::fprintf(stderr, "FAIL cap_image_edge %d refused\n", c.edge);
+                ++failures;
+                continue;
+            }
+            const Size out = fit_size(c.w, c.h, g);
+            if (out.w != c.ow || out.h != c.oh) {
+                std::fprintf(stderr, "FAIL edge cap %dx%d @%d -> %dx%d, want %dx%d\n", c.w, c.h, c.edge,
+                             out.w, out.h, c.ow, c.oh);
+                ++failures;
+            }
+        }
+        // Every capped canvas stays on the grid, inside the cap, and at or above the model's minimum cells.
+        const int edges[] = {256, 1024, 4096};
+        const Size inputs[] = {{4000, 3000}, {3000, 4000}, {1, 1}, {300000, 20}, {20, 300000}, {67, 47}, {1000, 10}};
+        for (int edge : edges) {
+            Geometry g{16, 2, 64, 16384};
+            if (!cap_image_edge(g, edge)) { ++failures; continue; }
+            for (Size input : inputs) {
+                const Size out = fit_size(input.w, input.h, g);
+                if (out.w <= 0 || out.h <= 0 || out.w % 32 || out.h % 32 || out.w > edge || out.h > edge ||
+                    (out.w / 32) * (out.h / 32) < 64) {
+                    std::fprintf(stderr, "FAIL edge-capped canvas %dx%d @%d -> %dx%d\n", input.w, input.h,
+                                 edge, out.w, out.h);
+                    ++failures;
+                }
+            }
+        }
+        // The two caps compose: the pixel budget still holds beside the per-side bound.
+        Geometry both{16, 2, 64, 16384};
+        if (!cap_image_geometry(both, 262144) || !cap_image_edge(both, 1024)) {
+            std::fprintf(stderr, "FAIL combined caps refused\n");
+            ++failures;
+        } else {
+            const Size out = fit_size(4000, 3000, both);
+            if (out.w > 1024 || out.h > 1024 || out.w % 32 || out.h % 32 || (int64_t) out.w * out.h > 262144 ||
+                (out.w / 32) * (out.h / 32) < 64) {
+                std::fprintf(stderr, "FAIL combined caps 4000x3000 -> %dx%d\n", out.w, out.h);
+                ++failures;
+            }
+        }
+        // Pixel-only caps obey the same minimum, including a non-grid-shaped source.
+        Geometry pixels_only{16, 2, 64, 16384};
+        if (!cap_image_geometry(pixels_only, 65536)) ++failures;
+        for (Size input : {Size{100, 40}, Size{40, 100}, Size{300000, 20}}) {
+            const Size out = fit_size(input.w, input.h, pixels_only);
+            if (out.w <= 0 || out.h <= 0 || out.w % 32 || out.h % 32 ||
+                (int64_t) out.w * out.h != 65536) {
+                std::fprintf(stderr, "FAIL pixel-only cap %dx%d -> %dx%d\n", input.w, input.h, out.w, out.h);
+                ++failures;
+            }
+        }
+        // An edge can hold 63 cells geometrically, but no 63-cell rectangle fits in an 8x8 grid.
+        // Reject the impossible combination in either order without mutating the failed cap.
+        Geometry first{16, 2, 63, 100}, second = first;
+        if (!cap_image_geometry(first, 63 * 1024) || cap_image_edge(first, 256) || first.max_edge != 0 ||
+            !cap_image_edge(second, 256) || cap_image_geometry(second, 63 * 1024) || second.pixel_cap ||
+            second.max_tokens != 100) {
+            std::fprintf(stderr, "FAIL incompatible grid bounds\n");
+            ++failures;
+        }
+        Geometry inconsistent{16, 2, 64, 63};
+        if (cap_image_geometry(inconsistent, 65536) || cap_image_edge(inconsistent, 1024)) {
+            std::fprintf(stderr, "FAIL impossible minimum and maximum\n");
+            ++failures;
+        }
+        // The tightest pixel budget must not round down below the minimum after the edge adjustment.
+        Geometry tight{16, 2, 64, 16384};
+        if (!cap_image_geometry(tight, 65536) || !cap_image_edge(tight, 1024)) ++failures;
+        for (int w = 100; w <= 2000; w += 37) {
+            for (int h = 40; h <= 1200; h += 71) {
+                const Size out = fit_size(w, h, tight);
+                if (out.w <= 0 || out.h <= 0 || out.w > 1024 || out.h > 1024 ||
+                    out.w % 32 || out.h % 32 || (int64_t) out.w * out.h != 65536) {
+                    std::fprintf(stderr, "FAIL tight combined caps %dx%d -> %dx%d\n", w, h, out.w, out.h);
+                    ++failures;
+                }
+            }
+        }
+        // 0 retains the default; a cap below one cell, or one the model's 64 cells cannot fit in as a square, is refused.
+        Geometry plain{16, 2, 64, 16384};
+        const Size before = fit_size(1920, 1080, plain);
+        Geometry zero = plain, bad = plain;
+        if (!cap_image_edge(zero, 0) || zero.max_edge != 0 || !(fit_size(1920, 1080, zero) == before) ||
+            cap_image_edge(bad, 255) || cap_image_edge(bad, 31) || cap_image_edge(bad, -1) || bad.max_edge != 0) {
+            std::fprintf(stderr, "FAIL edge cap default or minimum\n");
+            ++failures;
+        }
+    }
+
     // Extreme aspect ratio must still stay within max_tokens, and min_tokens == 0 must not leave a zero side.
     {
         const Size extreme = fit_size(300000, 20, g);

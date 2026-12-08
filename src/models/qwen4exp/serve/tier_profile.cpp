@@ -1,4 +1,5 @@
 // src/models/qwen4exp/serve/tier_profile.cpp - tier profile operations.
+#include "basalt/core/dma_fail_stop.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_engine.hpp"
 
@@ -186,15 +187,16 @@ bool QfnEngine::probe_adapt(const std::string& cmd, std::string& e) {
                                   !src.has_resident(out / g.n_expert, out % g.n_expert);
                 uint64_t off = 0;
                 if (xchg) {
-                    uint8_t* dst = src.spare_take(out / g.n_expert, off);
+                    uint8_t* dst = src.spare_take(out / g.n_expert, out % g.n_expert, off);
                     if (dst == nullptr) {
                         if (mv.empty()) { e = "PROBE adapt: no free RAM place for an evicted expert"; return false; }
                         break;
                     }
-                    if (cudaMemcpyAsync(dst, xcache.device_slot(slot), (size_t) lay.blob_bytes(out / g.n_expert),
+                    if (cudaMemcpyAsync(dst, xcache.device_slot(slot), (size_t) lay.blob_size(out / g.n_expert, out % g.n_expert),
                                         cudaMemcpyDeviceToHost, adapt_stream) != cudaSuccess) {
                         e = std::string("PROBE adapt: an eviction copy failed: ") + cudaGetErrorString(cudaGetLastError());
-                        (void) cudaStreamSynchronize(adapt_stream);
+                        basalt::core::require_dma_drained(cudaStreamSynchronize(adapt_stream) == cudaSuccess,
+                                                          "profile eviction rollback");
                         src.spare_return(out / g.n_expert, off);
                         return_spares(0);
                         return false;
@@ -203,11 +205,8 @@ bool QfnEngine::probe_adapt(const std::string& cmd, std::string& e) {
                 mv.push_back({slot, in, out, off, xchg});
             }
             if (mv.empty()) break;
-            if (cudaStreamSynchronize(adapt_stream) != cudaSuccess) {
-                e = std::string("PROBE adapt: ") + cudaGetErrorString(cudaGetLastError());
-                return_spares(0);
-                return false;
-            }
+            basalt::core::require_dma_drained(cudaStreamSynchronize(adapt_stream) == cudaSuccess,
+                                              "profile eviction copies");
             for (size_t mi = 0; mi < mv.size(); ++mi) {
                 const Mv& m = mv[mi];
                 if (m.out < 0) continue;
@@ -224,19 +223,17 @@ bool QfnEngine::probe_adapt(const std::string& cmd, std::string& e) {
             for (const Mv& m : mv) {
                 const int64_t li = m.in / g.n_expert;
                 const uint8_t* b = srcp->blob(li, m.in % g.n_expert);
-                if (b == nullptr || cudaMemcpyAsync(xcache.device_slot(m.slot), b, (size_t) lay.blob_bytes(li),
+                if (b == nullptr || cudaMemcpyAsync(xcache.device_slot(m.slot), b, (size_t) lay.blob_size(li, m.in % g.n_expert),
                                                     cudaMemcpyHostToDevice, adapt_stream) != cudaSuccess) {
-                    (void) cudaStreamSynchronize(adapt_stream);
+                    basalt::core::require_dma_drained(cudaStreamSynchronize(adapt_stream) == cudaSuccess,
+                                                      "profile refill rollback");
                     res_upload();
                     e = "PROBE adapt: an expert's copy into its slot failed";
                     return false;
                 }
             }
-            if (cudaStreamSynchronize(adapt_stream) != cudaSuccess) {
-                res_upload();
-                e = std::string("PROBE adapt: ") + cudaGetErrorString(cudaGetLastError());
-                return false;
-            }
+            basalt::core::require_dma_drained(cudaStreamSynchronize(adapt_stream) == cudaSuccess,
+                                              "profile refill copies");
             for (const Mv& m : mv) {
                 const int64_t li = m.in / g.n_expert, ei = m.in % g.n_expert;
                 host_res[(size_t) m.in] = m.slot;
@@ -302,7 +299,7 @@ basalt::model::Result QfnEngine::probe_command(const std::string& line) {
     }
     if (line == "PROBE adapt" || line.rfind("PROBE adapt ", 0) == 0) {
         ba_join();
-        if (!probe_adapt(line, e)) return {basalt::model::Status::Error, e};
+        if (!finish_loan_return(true, e) || !probe_adapt(line, e)) return {basalt::model::Status::Error, e};
         return {};
     }
     return {basalt::model::Status::NotImplemented, "PROBE: expected PROBE rates, PROBE set or PROBE adapt"};

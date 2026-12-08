@@ -59,6 +59,41 @@ bool decode_image(const uint8_t* data, size_t len, Image& out, std::string& err,
     return true;
 }
 
+// A rectangular integer grid must satisfy both token bounds and, when present, the edge bound.
+static bool feasible_grid(int64_t need, int64_t max_tokens, int64_t cells) {
+    if (need > max_tokens || cells < 1) return false;
+    for (int64_t short_side = 1; short_side <= cells && short_side <= (need + short_side - 1) / short_side; ++short_side) {
+        const int64_t long_side = (need + short_side - 1) / short_side;
+        if (long_side <= cells && short_side * long_side <= max_tokens) return true;
+    }
+    return false;
+}
+
+bool cap_image_geometry(Geometry& g, int64_t max_pixels) {
+    if (max_pixels == 0) return true;
+    if (max_pixels < 0 || g.patch <= 0 || g.merge <= 0 || g.min_tokens < 0 || g.max_tokens <= 0) return false;
+    const int64_t f = (int64_t) g.patch * g.merge;
+    if (f > max_pixels / f) return false;
+    const int64_t tokens = std::min<int64_t>(g.max_tokens, max_pixels / (f * f));
+    const int64_t cells = g.max_edge > 0 ? g.max_edge / f : tokens;
+    if (!feasible_grid(std::max(g.min_tokens, 1), tokens, cells)) return false;
+    g.max_tokens = (int) tokens;
+    g.pixel_cap = true;
+    return true;
+}
+
+bool cap_image_edge(Geometry& g, int64_t max_edge) {
+    if (max_edge == 0) return true;
+    if (max_edge < 0 || g.patch <= 0 || g.merge <= 0 || g.min_tokens < 0 ||
+        g.max_tokens < std::max(g.min_tokens, 1)) return false;
+    const int64_t f = (int64_t) g.patch * g.merge;
+    const int64_t cells = max_edge / f;
+    const int64_t need = std::max<int64_t>(g.min_tokens, 1);
+    if (!feasible_grid(need, g.max_tokens, cells)) return false;
+    g.max_edge = max_edge;
+    return true;
+}
+
 Size fit_size(int w, int h, const Geometry& g) {
     if (w <= 0 || h <= 0 || g.patch <= 0 || g.merge <= 0 || g.max_tokens <= 0) return {0, 0};
     const int64_t f = (int64_t) g.patch * g.merge;
@@ -80,6 +115,22 @@ Size fit_size(int w, int h, const Geometry& g) {
     }
     hb = std::max(f, hb);
     wb = std::max(f, wb);
+    // A per-side cap scales both sides down together, keeping the ratio, then to whole cells (never below one).
+    if (g.max_edge > 0) {
+        const int64_t edge = std::max(f, (int64_t) (g.max_edge / f) * f);
+        if (wb > edge || hb > edge) {
+            const double beta = (double) std::max(wb, hb) / (double) edge;
+            wb = std::max(f, floor_f((double) wb / beta));
+            hb = std::max(f, floor_f((double) hb / beta));
+        }
+        // The cap can leave an extreme ratio below the model's minimum cells: grow the shorter side, within the cap,
+        // back to it.  Both sides at the cap hold cells * cells >= min_tokens (cap_image_edge's own check).
+        const int64_t need = std::max<int64_t>(g.min_tokens, 1);
+        while ((wb / f) * (hb / f) < need && (wb < edge || hb < edge)) {
+            if (wb <= hb) wb = std::min(edge, wb + f);
+            else hb = std::min(edge, hb + f);
+        }
+    }
     // Clamping one axis up to `f` (or extreme aspect ratios) can push the product past max_tokens; shrink until it fits.
     while ((hb / f) * (wb / f) > g.max_tokens) {
         if (hb == f && wb == f) break;
@@ -98,6 +149,28 @@ Size fit_size(int w, int h, const Geometry& g) {
                 wb = w2;
             }
         }
+    }
+    // Grid rounding after the maximum-token shrink can fall below the minimum. Find a feasible grid, preferring
+    // the longest side near the current result; return an empty size if the two token bounds cannot fit together.
+    if ((g.max_edge > 0 || g.pixel_cap) && (wb / f) * (hb / f) < std::max(g.min_tokens, 1)) {
+        const int64_t need = std::max(g.min_tokens, 1);
+        const int64_t limit = g.max_edge > 0 ? std::min<int64_t>(g.max_edge / f, g.max_tokens) : g.max_tokens;
+        const bool wide = w >= h;
+        const int64_t target = std::max(wb, hb) / f;
+        int64_t best_long = 0, best_short = 0, best_distance = INT64_MAX;
+        for (int64_t shorter = 1; shorter <= limit && shorter <= (need + shorter - 1) / shorter; ++shorter) {
+            const int64_t longer = (need + shorter - 1) / shorter;
+            if (longer > limit || longer * shorter > g.max_tokens) continue;
+            const int64_t distance = longer > target ? longer - target : target - longer;
+            if (distance < best_distance) {
+                best_long = longer;
+                best_short = shorter;
+                best_distance = distance;
+            }
+        }
+        if (!best_long) return {0, 0};
+        wb = (wide ? best_long : best_short) * f;
+        hb = (wide ? best_short : best_long) * f;
     }
     return {(int) wb, (int) hb};
 }

@@ -140,13 +140,26 @@ int seam_cases() {
     check(read_file(abs, bytes), "the absolute path opens");
     std::printf("path_utf8 %-56s -> %s\n", "absolute form", esc(abs).c_str());
 
+    std::string missing_abs;
+    check(basalt::platform::absolute_path(dir + "/missing.basalt", missing_abs) &&
+          slashes(missing_abs) == slashes(dir) + "/missing.basalt", "absolute_path accepts a missing file");
+#if !defined(_WIN32)
+    const std::string link = dir + "/config.json";
+    std::filesystem::create_symlink(file, link, ec);
+    std::string link_abs;
+    check(!ec && basalt::platform::absolute_path(link, link_abs) && link_abs == link,
+          "absolute_path keeps the symlink's own name");
+#endif
+
     // the working directory, and a path relative to it: `_chdir` is an ANSI call, `_wchdir` is not
     std::string back;
     const bool have_cwd = basalt::platform::absolute_path(".", back);
     check(have_cwd, "absolute_path of the current directory");
     if (have_cwd && basalt::platform::set_working_dir(dir) == 0) {
         std::string here;
-        check(basalt::platform::absolute_path(".", here) && slashes(here) == slashes(dir),
+        std::error_code same_ec;
+        check(basalt::platform::absolute_path(".", here) &&
+              std::filesystem::equivalent(std::filesystem::path(here), std::filesystem::path(dir), same_ec) && !same_ec,
               "set_working_dir took the UTF-8 path");
         const std::string base = tail(file);
         check(read_file(base, bytes), "a path relative to it opens");

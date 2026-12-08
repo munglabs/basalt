@@ -23,6 +23,8 @@ struct Geometry {
     int merge = 2;           ///< patches per merged token side
     int min_tokens = 64;     ///< merged tokens (the Qwen3-VL processors' shortest_edge, 65,536 pixels)
     int max_tokens = 4096;
+    int64_t max_edge = 0;    ///< cap on the canvas's each side in pixels, rounded down to whole cells; 0 retains the default
+    bool pixel_cap = false;  ///< preserve the minimum grid when a pixel cap is active
 };
 
 struct Size {
@@ -44,7 +46,17 @@ bool decode_image(const uint8_t* data, size_t len, Image& out, std::string& err,
 /// `src` resampled to w x h (Pillow-style bicubic).
 Image resize_bicubic_to(const Image& src, int w, int h);
 
-/// The canvas size for a w x h picture: a multiple of patch * merge, within [min_tokens, max_tokens] merged tokens.
+/// Restrict the final canvas to `max_pixels`, rounded down to whole merge cells; 0 retains the default.
+/// False when the pixel budget, existing token maximum, and any edge cap cannot contain a valid minimum grid.
+/// On failure the geometry is unchanged.
+bool cap_image_geometry(Geometry& g, int64_t max_pixels);
+
+/// Restrict the final canvas to `max_edge` pixels a side, rounded down to whole merge cells; 0 retains the default.
+/// False when the edge and token bounds cannot contain a valid minimum grid; on failure the geometry is unchanged.
+bool cap_image_edge(Geometry& g, int64_t max_edge);
+
+/// The canvas size for a w x h picture: a multiple of patch * merge, within [min_tokens, max_tokens] merged tokens
+/// and within `max_edge` pixels a side when it is set.
 Size fit_size(int w, int h, const Geometry& g);
 
 /// The picture resized to the `target` canvas, each side on its own (no padding).

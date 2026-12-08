@@ -78,7 +78,9 @@ struct FileExpertSource {
     FileExpertSource();
     ~FileExpertSource();
     mutable std::unique_ptr<AdviseWorker> advise_worker_;
-    mutable std::once_flag advise_once_;
+    mutable std::mutex advise_start_mu_;
+    mutable std::mutex advice_filter_mu_;
+    bool advice_disabled_ = false;
     static constexpr uint64_t kNoComplement = ~uint64_t{0};
     uint8_t file[8] = {1,2,3,4,5,6,7,8}, ram[8] = {8,7,6,5,4,3,2,1};
     const uint8_t* base_ = file;
@@ -90,6 +92,13 @@ struct FileExpertSource {
     int fd_ = 123;
     uint64_t file_off_ = 0, mapped_bytes_ = 8;
     std::vector<uint64_t> layer_offsets_{0,4}, layer_blob_bytes_{2,2};
+    std::vector<uint64_t> expert_bytes_, expert_off_;
+    uint64_t blob_bytes_at(int64_t l, int64_t e) const {
+        return expert_bytes_.empty() ? layer_blob_bytes_[(size_t) l] : expert_bytes_[(size_t) l * (size_t) n_expert_ + (size_t) e];
+    }
+    uint64_t blob_off_at(int64_t l, int64_t e) const {
+        return layer_offsets_[(size_t) l] + (expert_bytes_.empty() ? (uint64_t) e * layer_blob_bytes_[(size_t) l] : expert_off_[(size_t) l * (size_t) n_expert_ + (size_t) e]);
+    }
     std::vector<uint64_t> complement_offsets_ = std::vector<uint64_t>(4, kNoComplement);
     std::vector<const uint8_t*> override_;
     std::atomic<int64_t> ram_reads_{0}, file_reads_{0};
@@ -113,6 +122,7 @@ int main(int argc, char** argv) {
     FileExpertSource s;
     std::string stage = argv[1], path = argv[2];
     s.complement_ready_ = stage != "init";
+    s.advice_disabled_ = stage != "init";
     if (stage == "ram") s.complement_offsets_[3] = 0;
     if (stage == "override") {
         s.override_.resize(4);
@@ -152,6 +162,19 @@ int main(int argc, char** argv) {
         if (!s.blob(1,1) || !s.file_extent(1,1,fd,offset) || !s.copy_blob(1,1,dst) || !s.blob(1,1)) return 3;
         return s.file_reads_ == 2 && s.file_read_bytes_ == 6 && s.reads_ == 2 ? 0 : 3;
     }
+    if (path == "worker-transition") {
+        const int32_t id = 1;
+        for (int i = 0; i < 200; ++i) s.advise_cpu(1, &id, 1);
+        int at_disable;
+        {
+            std::lock_guard<std::mutex> g(s.advice_filter_mu_);
+            s.advice_disabled_ = true;
+            at_disable = basalt::platform::advice_calls.load();
+        }
+        for (int i = 0; i < 200; ++i) s.advise_cpu(1, &id, 1);
+        s.advise_worker_.reset();
+        return basalt::platform::advice_calls == at_disable ? 0 : 3;
+    }
     if (path == "worker-placement") {
         // Exercise the real worker while the placement generation changes. Other placement state stays fixed.
         s.complement_ready_ = true;
@@ -159,7 +182,7 @@ int main(int argc, char** argv) {
         s.advise_cpu(1, &id, 1);
         for (int i = 0; i < 10000; ++i) { ++s.places_gen_; s.advise_cpu(1, &id, 1); }
         s.advise_worker_.reset();
-        return basalt::platform::advice_calls > 0 ? 0 : 3;
+        return basalt::platform::advice_calls == 0 ? 0 : 3;
     }
     auto run = [&] {
         ExpertFileTraceScope trace("fixture/caller");
@@ -206,7 +229,7 @@ int main(int argc, char** argv) {
             const int32_t expert = 1;
             s.advise_cpu(1,&expert,1);
             s.advise_worker_.reset(); // drain and join the actual worker
-            return basalt::platform::advice_calls == (stage == "ram" ? 0 : 1);
+            return basalt::platform::advice_calls == (stage == "init" ? 1 : 0);
         }
         return false;
     };
@@ -305,6 +328,7 @@ with tempfile.TemporaryDirectory(prefix="basalt-expert-trace-") as tmp:
                         expected.append("reader=loader/staged-buffered fd=20 offset=1 bytes=2")
             assert result.stderr.splitlines() == ["basalt expert-file: event=file-read-request " + e for e in expected]
     for value in ("0", "1"):
+        subprocess.run([str(exe), "init", "worker-transition", value], check=True, capture_output=True)
         subprocess.run([str(exe), "ready", "worker-placement", value], check=True, capture_output=True)
     for value in ("0", "1"):
         result = subprocess.run([str(exe), "ready", "cumulative", value], capture_output=True, text=True)
@@ -329,7 +353,7 @@ with tempfile.TemporaryDirectory(prefix="basalt-expert-trace-") as tmp:
                 result = subprocess.run([str(exe), stage, path, value], capture_output=True, text=True)
                 assert result.returncode == 0, (value, stage, path, result)
                 held = stage in ("ram", "override") and path in ("blob", "copy_blob", "file_extent")
-                held |= stage == "ram" and path in ("advise_pairs", "advise_cpu")
+                held |= stage != "init" and path in ("advise_pairs", "advise_cpu")
                 traced = value == "1" and not held and path not in ("invalid", "context")
                 if traced:
                     pathway = "copy_from_files" if path in ("copy_blob", "equals_file") else "advise_pairs" if path == "advise_cpu" else path

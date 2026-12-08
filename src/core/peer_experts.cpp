@@ -48,6 +48,15 @@ struct On {
     ~On() { int cur = 0; cudaGetDevice(&cur); if (cur != prev) cudaSetDevice(prev); }
 };
 
+[[noreturn]] void peer_fail_stop(const char* what, cudaError_t error) {
+    // A failed CUDA fence does not prove DMA has stopped. Do not run destructors
+    // that could release its host or device buffers; terminate the engine process.
+    std::fprintf(stderr, "peer experts: fatal %s: %s; terminating without teardown\n",
+                 what, cudaGetErrorString(error));
+    std::fflush(stderr);
+    std::_Exit(EXIT_FAILURE);
+}
+
 bool ck(cudaError_t e, const char* what, std::string& err) {
     if (e == cudaSuccess) return true;
     err = std::string("peer experts: ") + what + ": " + cudaGetErrorString(e);
@@ -65,8 +74,18 @@ void PeerExperts::close() {
         std::string e;
         raise(0, nullptr, nullptr, e);   // an armed share's wait ends
         On on(device_);
-        if (stream_) cudaStreamSynchronize(stream_);
-        if (refill_) cudaStreamSynchronize(refill_);
+        if (stream_) {
+            const cudaError_t status = cudaStreamSynchronize(stream_);
+            if (status != cudaSuccess) peer_fail_stop("compute stream teardown", status);
+        }
+        if (fetch_) {
+            const cudaError_t status = cudaStreamSynchronize(fetch_);
+            if (status != cudaSuccess) peer_fail_stop("fetch stream teardown", status);
+        }
+        const cudaError_t drain = refill_ ? cudaStreamSynchronize(refill_) : cudaSuccess;
+        if (drain != cudaSuccess) peer_fail_stop("refill stream teardown", drain);
+        if (fsrc_ != nullptr)
+            for (const Evict& x : evicting_) if (x.off != kHasPlace) fsrc_->spare_return(x.layer, x.off);
         cache_.close();
         if (d_x_) cudaFree(d_x_);
         if (d_out_) cudaFree(d_out_);
@@ -82,7 +101,6 @@ void PeerExperts::close() {
         if (stream_) cudaStreamDestroy(stream_);
         if (refill_) cudaStreamDestroy(refill_);
         for (cudaEvent_t e : marks_) cudaEventDestroy(e);
-        if (fetch_) cudaStreamSynchronize(fetch_);
         if (scratch_base_) cudaFree(scratch_base_);
         if (d_fplan_) cudaFree(d_fplan_);
         if (h_fplan_) cudaFreeHost(h_fplan_);
@@ -113,6 +131,7 @@ void PeerExperts::close() {
     queued_ = false;
     loaded_.clear();
     evicting_.clear();
+    evict_abort_pending_ = false;
     pending_.clear();
     loaned_ = 0;
     refill_skips_ = {};
@@ -172,7 +191,8 @@ bool PeerExperts::prepare(int device, ExpertSource& src, int64_t n_layers, int64
     close();
     // the peer path feeds q8_1 activations and has no EXL3 kernels (the load refuses these packs earlier)
     for (const auto& f : basalt::kernels::cpu::expert_layout().fmt)
-        if (basalt::kernels::cpu::exl3_supported(f.gu_type) || basalt::kernels::cpu::exl3_supported(f.d_type)) {
+        if (basalt::kernels::cpu::exl3_supported(f.gu_type) || basalt::kernels::cpu::exl3_supported(f.d_type) ||
+            basalt::kernels::cpu::stq_pair_supported(f.gu_type) || basalt::kernels::cpu::stq_pair_supported(f.d_type)) {
             err = "peer experts: EXL3 experts are not supported";
             return false;
         }
@@ -673,31 +693,41 @@ bool PeerExperts::adapt(const float* usage, const int32_t* res0, int max_swaps, 
             if (slot < 0 || !fsrc_->has_resident(s.layer, s.in)) continue;
             uint64_t off = kHasPlace;
             if (!fsrc_->has_resident(s.layer, s.out)) {
-                uint8_t* dst = fsrc_->spare_take(s.layer, off);
+                uint8_t* dst = fsrc_->spare_take(s.layer, s.out, off);
                 if (dst == nullptr) continue;
-                if (!ck(cudaMemcpyAsync(dst, cache_.device_slot(slot), (size_t) lay.blob_bytes(s.layer),
+                // Record the reservation before enqueueing so every failure path owns it.
+                evicting_.push_back({s.layer, s.in, s.out, slot, off});
+                if (!ck(cudaMemcpyAsync(dst, cache_.device_slot(slot), (size_t) lay.blob_size(s.layer, s.out),
                                         cudaMemcpyDeviceToHost, refill_), "evict", err)) {
-                    fsrc_->spare_return(s.layer, off);
+                    evict_abort_pending_ = true;
+                    if (!abort_evictions()) err += "; eviction stream drain failed; reservations quarantined";
                     return false;
                 }
+            } else {
+                evicting_.push_back({s.layer, s.in, s.out, slot, off});
             }
-            evicting_.push_back({s.layer, s.in, s.out, slot, off});
         }
-        return evicting_.empty() || ck(cudaEventRecord(evict_ev_, refill_), "evict event", err);
+        if (evicting_.empty()) return true;
+        if (ck(cudaEventRecord(evict_ev_, refill_), "evict event", err)) return true;
+        evict_abort_pending_ = true;
+        if (!abort_evictions()) err += "; eviction stream drain failed; reservations quarantined";
+        return false;
     }
     for (const Swap& s : swaps) {
         const size_t in = (size_t) (s.layer * n_expert_ + s.in), out = (size_t) (s.layer * n_expert_ + s.out);
         const int32_t slot = res_[out];
         const uint8_t* b = src_->blob(s.layer, s.in);
         if (slot < 0 || b == nullptr) continue;
-        if (!ck(cudaMemcpyAsync(cache_.device_slot(slot), b, (size_t) lay.blob_bytes(s.layer), cudaMemcpyHostToDevice,
-                                refill_), "refill", err))
-            return false;
+        const cudaError_t refill_status = cudaMemcpyAsync(cache_.device_slot(slot), b,
+            (size_t) lay.blob_size(s.layer, s.in), cudaMemcpyHostToDevice, refill_);
+        if (refill_status != cudaSuccess) peer_fail_stop("adaptive refill enqueue", refill_status);
         res_[out] = kNotResident;              // evicted now: the CPU computes it meanwhile
         pending_.emplace_back((int32_t) in, slot);
         ++swaps_;
     }
-    return ck(cudaEventRecord(refill_ev_, refill_), "refill event", err);
+    const cudaError_t status = cudaEventRecord(refill_ev_, refill_);
+    if (status != cudaSuccess) peer_fail_stop("refill event record", status);
+    return true;
 }
 
 std::vector<size_t> PeerExperts::incoming() const {
@@ -746,19 +776,21 @@ bool PeerExperts::reassign(int64_t layer, int32_t in, int64_t lout, int32_t out,
     }
     const auto& lay = basalt::kernels::cpu::expert_layout();
     On on(device_);
-    if (!ck(cudaMemcpyAsync(cache_.device_slot(slot), blob, (size_t) lay.blob_bytes(lout), cudaMemcpyHostToDevice,
+    if (!ck(cudaMemcpyAsync(cache_.device_slot(slot), blob, (size_t) lay.blob_size(lout, out), cudaMemcpyHostToDevice,
                             refill_), "reassign", err))
         return false;
     res_[i_in] = kNotResident;
     pending_.emplace_back((int32_t) i_out, slot);
     ++swaps_;
-    return ck(cudaEventRecord(refill_ev_, refill_), "reassign event", err);
+    const cudaError_t status = cudaEventRecord(refill_ev_, refill_);
+    if (status != cudaSuccess) peer_fail_stop("reassign event record", status);
+    return true;
 }
 
 bool PeerExperts::copy_to(int64_t layer, int64_t expert, uint8_t* dst, cudaStream_t stream, std::string& err) {
     const uint8_t* p = slot_ptr(layer, expert);
     if (p == nullptr) { err = "peer experts: an expert to copy out is not resident"; return false; }
-    return ck(cudaMemcpyPeerAsync(dst, 0, p, device_, (size_t) basalt::kernels::cpu::expert_layout().blob_bytes(layer),
+    return ck(cudaMemcpyPeerAsync(dst, 0, p, device_, (size_t) basalt::kernels::cpu::expert_layout().blob_size(layer, expert),
                                   stream), "copy to the primary", err);
 }
 
@@ -784,11 +816,13 @@ bool PeerExperts::give_back(const std::vector<std::pair<int32_t, int32_t>>& lent
         const int64_t l = i / n_expert_, e = i % n_expert_;
         const uint8_t* b = src_->blob(l, e);
         if (b == nullptr) { err = "peer experts: a lent expert has no host copy"; return false; }
-        if (!ck(cudaMemcpyAsync(cache_.device_slot(slot), b, (size_t) lay.blob_bytes(l), cudaMemcpyHostToDevice, refill_),
+        if (!ck(cudaMemcpyAsync(cache_.device_slot(slot), b, (size_t) lay.blob_size(l, e), cudaMemcpyHostToDevice, refill_),
                 "give back", err))
             return false;
     }
-    return ck(cudaEventRecord(refill_ev_, refill_), "give back event", err);
+    const cudaError_t status = cudaEventRecord(refill_ev_, refill_);
+    if (status != cudaSuccess) peer_fail_stop("give back event record", status);
+    return true;
 }
 
 bool PeerExperts::give_back_wait(std::vector<std::pair<int32_t, int32_t>>& lent, std::string& err) {
@@ -827,7 +861,7 @@ bool PeerExperts::place(const std::vector<std::pair<int32_t, int32_t>>& want, in
         const int64_t l = i / n_expert_, e = i % n_expert_;
         const uint8_t* b = src_->blob(l, e);
         if (b == nullptr) continue;
-        if (!ck(cudaMemcpyAsync(cache_.device_slot(slot), b, (size_t) lay.blob_bytes(l), cudaMemcpyHostToDevice, refill_),
+        if (!ck(cudaMemcpyAsync(cache_.device_slot(slot), b, (size_t) lay.blob_size(l, e), cudaMemcpyHostToDevice, refill_),
                 "place", err))
             return false;
         done.emplace_back(slot, i);
@@ -868,7 +902,7 @@ bool PeerExperts::wake(std::string& err, std::function<bool(const void*, uint64_
         const int64_t l = i / n_expert_, e = i % n_expert_;
         const uint8_t* b = src_->blob(l, e);
         if (b == nullptr) { err = "peer experts: a lent expert has no host copy"; return false; }
-        copies.push_back({b, (uint8_t*) cache_.device_slot(slot), (uint64_t) lay.blob_bytes(l)});
+        copies.push_back({b, (uint8_t*) cache_.device_slot(slot), (uint64_t) lay.blob_size(l, e)});
     }
     std::sort(copies.begin(), copies.end(),
               [](const Copy& x, const Copy& y) { return std::less<const uint8_t*>()(x.src, y.src); });
@@ -882,10 +916,8 @@ bool PeerExperts::wake(std::string& err, std::function<bool(const void*, uint64_
                 wake_failed_ = true;
                 return;
             }
-        if (cudaEventRecord(refill_ev_, refill_) != cudaSuccess) {
-            (void) cudaGetLastError();
-            wake_failed_ = true;
-        }
+        const cudaError_t status = cudaEventRecord(refill_ev_, refill_);
+        if (status != cudaSuccess) peer_fail_stop("wake event record", status);
     });
     return true;
 }
@@ -901,12 +933,26 @@ bool PeerExperts::wake_wait(std::string& err) {
     return give_back_wait(asleep_, err);
 }
 
+bool PeerExperts::abort_evictions() {
+    // The caller has selected device_. Never recycle a place until the stream has
+    // positively drained; a failed drain terminates without running teardown.
+    const cudaError_t drain = cudaStreamSynchronize(refill_);
+    if (drain != cudaSuccess) peer_fail_stop("eviction stream drain", drain);
+    for (const Evict& x : evicting_)
+        if (x.off != kHasPlace) fsrc_->spare_return(x.layer, x.off);
+    evicting_.clear();
+    evict_abort_pending_ = false;
+    return true;
+}
+
 bool PeerExperts::issue_pending(bool wait) {
     basalt::core::ExpertFileTraceScope expert_file_trace("core/peer_experts/PeerExperts::issue_pending");
     if (evicting_.empty()) return true;
     On on(device_);
-    if (wait) cudaEventSynchronize(evict_ev_);
-    else if (cudaEventQuery(evict_ev_) != cudaSuccess) return false;
+    if (evict_abort_pending_) return wait && abort_evictions();
+    const cudaError_t evict_status = wait ? cudaEventSynchronize(evict_ev_) : cudaEventQuery(evict_ev_);
+    if (!wait && evict_status == cudaErrorNotReady) return false;
+    if (evict_status != cudaSuccess) peer_fail_stop("eviction event", evict_status);
     // the victims are in RAM now: they are computed from there while their slots take the incoming experts
     const auto& lay = basalt::kernels::cpu::expert_layout();
     for (const Evict& x : evicting_) {
@@ -921,19 +967,24 @@ bool PeerExperts::issue_pending(bool wait) {
             fsrc_->spare_return(x.layer, x.off);   // the victim got a place meanwhile: try again next round
             continue;
         }
-        if (b == nullptr ||
-            cudaMemcpyAsync(cache_.device_slot(x.slot), b, (size_t) lay.blob_bytes(x.layer), cudaMemcpyHostToDevice,
-                            refill_) != cudaSuccess) {
-            basalt::log::warn("basalt", "peer experts: an exclusive swap failed (layer %d, expert %d)", (int) x.layer,
-                         (int) x.in);
+        if (b == nullptr) {
+            basalt::log::warn("basalt", "peer experts: an exclusive swap has no host source (layer %d, expert %d)",
+                              (int) x.layer, (int) x.in);
             continue;
         }
+        const cudaError_t refill_status = cudaMemcpyAsync(cache_.device_slot(x.slot), b,
+            (size_t) lay.blob_size(x.layer, x.in), cudaMemcpyHostToDevice, refill_);
+        if (refill_status != cudaSuccess) peer_fail_stop("exclusive refill enqueue", refill_status);
         res_[(size_t) (x.layer * n_expert_ + x.out)] = kNotResident;
         pending_.emplace_back((int32_t) (x.layer * n_expert_ + x.in), x.slot);
         ++swaps_;
     }
     evicting_.clear();
-    return pending_.empty() || cudaEventRecord(refill_ev_, refill_) == cudaSuccess;
+    if (!pending_.empty()) {
+        const cudaError_t status = cudaEventRecord(refill_ev_, refill_);
+        if (status != cudaSuccess) peer_fail_stop("refill event record", status);
+    }
+    return true;
 }
 
 void PeerExperts::apply_pending(bool wait) {
@@ -941,8 +992,9 @@ void PeerExperts::apply_pending(bool wait) {
     if (pending_.empty()) return;
     {
         On on(device_);
-        if (wait) cudaEventSynchronize(refill_ev_);
-        else if (cudaEventQuery(refill_ev_) != cudaSuccess) return;
+        const cudaError_t status = wait ? cudaEventSynchronize(refill_ev_) : cudaEventQuery(refill_ev_);
+        if (!wait && status == cudaErrorNotReady) return;
+        if (status != cudaSuccess) peer_fail_stop("refill event", status);
     }
     for (const auto& [i, slot] : pending_) {
         res_[(size_t) i] = slot;

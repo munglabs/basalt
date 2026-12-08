@@ -27,8 +27,12 @@ void prompt_windows() {
     struct Slot { bool active, stop; };
     std::vector<Slot> slots = {{true, false}, {false, false}};
     std::deque<std::string> commands = {"BSTOP 0", "BSTOP 1"};
-    check(!prompt_window_queue(commands, slots) && slots[0].stop && !slots[1].stop &&
+    check(prompt_window_queue(commands, slots) && slots[0].stop && !slots[1].stop &&
           commands == std::deque<std::string>{"BSTOP 1"}, "a stop for the slot being admitted stays queued");
+    slots[0].stop = false;
+    commands = {"BSTOP 1", "PFREE 2"};
+    check(prompt_window_queue(commands, slots) && !slots[0].stop && commands.size() == 2,
+          "an ended request's stop and PFREE stay queued without holding the running slot's windows");
     slots[0].stop = false;
     commands = {"BGEN 1 4 3,4", "BSTOP 0"};
     check(!prompt_window_queue(commands, slots) && commands.size() == 2 && !slots[0].stop,
@@ -112,6 +116,24 @@ void prompt_yield() {
           "a read finds its own yield behind pending commands without consuming them");
     check(!prompt_yield_queue(commands, 1), "one yield request parks a read once");
 
+    using basalt::program::serve::admission_can_yield;
+    using basalt::program::serve::admission_gridded;
+    check(admission_gridded(false, 0, 4, true, 1), "a lone batch admission in slot 0 reads on the canonical grid");
+    check(admission_gridded(false, 2, 4, true, 1), "a lone batch admission in a secondary slot reads on the canonical grid");
+    check(!admission_gridded(false, 0, 1, true, 1), "a one-slot server has no other slot to yield to and does not grid");
+    check(!admission_gridded(false, 0, 0, false, 1), "a non-batched run with no slots does not grid");
+    check(!admission_gridded(false, 0, 4, true, 0), "a lone admission with prompt cache off cannot yield and does not grid");
+    check(admission_gridded(true, 0, 4, true, 0), "an admission beside running slots still grids with prompt cache off");
+    check(!admission_gridded(false, -1, 4, true, 1), "a solo GEN/SGEN read is not gridded when no batch is active");
+    check(!admission_gridded(true, 0, 4, false, 1), "an already active slot does not grid");
+    check(admission_can_yield(0, 4, false, 1), "a batch admission in slot 0 can yield to BYIELD 0");
+    check(admission_can_yield(3, 4, false, 1), "a batch admission in a secondary slot can yield");
+    check(!admission_can_yield(0, 1, false, 1), "a one-slot server cannot yield to another slot");
+    check(!admission_can_yield(-1, 4, false, 1), "a non-admission request cannot yield through yield_admission");
+    check(!admission_can_yield(4, 4, false, 1), "an out-of-range slot cannot yield");
+    check(!admission_can_yield(0, 4, true, 1), "a perplexity run never yields");
+    check(!admission_can_yield(0, 4, false, 0), "a run with prompt cache off does not yield a partial read it cannot resume");
+
     using basalt::program::serve::prompt_first_windows;
     struct Slot { bool active; int produced; int max_new; bool stop = false; };
     std::vector<Slot> slots = {{false, 0, 20}, {true, 0, 64}, {true, 3, 64}};
@@ -167,6 +189,8 @@ void prompt_yield() {
         }
     }
     check(same, "resuming every chunk of uneven prompt parts preserves every original boundary without rereading rows");
+    check(prefill_chunk_rows(22035, 4096, 7346) == 3673,
+          "a wide read resuming in prompt windows partitions its remainder to fit them");
 }
 
 using Groups = std::vector<std::vector<size_t>>;

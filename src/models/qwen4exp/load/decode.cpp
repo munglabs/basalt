@@ -112,10 +112,9 @@ int decode(Context& context) {
         int64_t adapt_rounds = 0;   // counted here: `rounds` is declared below the adapt lambda
         auto apply_pending = [&](bool wait) {
             if (pending.empty()) return;
-            if (wait) cudaEventSynchronize(adapt_ev);
-            else if (cudaEventQuery(adapt_ev) != cudaSuccess) {
-                return;
-            }
+            const cudaError_t status = wait ? cudaEventSynchronize(adapt_ev) : cudaEventQuery(adapt_ev);
+            if (!wait && status == cudaErrorNotReady) return;
+            basalt::core::require_dma_drained(status == cudaSuccess, "generation adaptive event");
             adapt_ev_live = false;
             src.commit_exchanges();   // the resident RAM mode: the evicted experts take their places in RAM
             for (const auto& [i, slot] : pending) {
@@ -130,8 +129,10 @@ int decode(Context& context) {
             if (adapt_ev_live) {
                 apply_pending(true);
                 adapt_ev_live = false;
-            } else if (adapt_stream != nullptr) {
-                (void) cudaStreamSynchronize(adapt_stream);
+            }
+            if (adapt_stream != nullptr) {
+                basalt::core::require_dma_drained(cudaStreamSynchronize(adapt_stream) == cudaSuccess,
+                                                  "generation adaptive cleanup");
             }
             if (adapt_ev != nullptr) { cudaEventDestroy(adapt_ev); adapt_ev = nullptr; }
             if (adapt_stream != nullptr) { cudaStreamDestroy(adapt_stream); adapt_stream = nullptr; }
@@ -189,22 +190,22 @@ int decode(Context& context) {
                 const int32_t slot = host_res[out];
                 const uint8_t* b = srcp->blob(s.layer, s.in);
                 // asynchronous: the copies run while the MTP drafts; the next window waits for them
-                if (slot < 0 || b == nullptr ||
-                    cudaMemcpyAsync(xcache.device_slot(slot), b, (size_t) basalt::kernels::cpu::expert_layout().blob_bytes(s.layer),
-                                    cudaMemcpyHostToDevice, adapt_stream) != cudaSuccess) {
-                    if (!pending.empty()) {
-                        cudaEventRecord(adapt_ev, adapt_stream);
-                        adapt_ev_live = true;
-                    }
-                    basalt::log::error("basalt generate", "an adaptive refill failed");
-                    return false;
-                }
+                // Every victim in the batch was staged already. A partial refill cannot
+                // safely commit all those exchanges, so fail-stop rather than publish it.
+                basalt::core::require_dma_drained(slot >= 0 && b != nullptr,
+                                                  "generation adaptive refill source");
+                basalt::core::require_dma_drained(
+                    cudaMemcpyAsync(xcache.device_slot(slot), b,
+                        (size_t) basalt::kernels::cpu::expert_layout().blob_size(s.layer, s.in),
+                        cudaMemcpyHostToDevice, adapt_stream) == cudaSuccess,
+                    "generation adaptive refill enqueue");
                 host_res[out] = basalt::core::kNotResident;   // evicted now: the CPU computes it meanwhile
                 srcp->prefetch(s.layer, s.out);   // a file-backed arena released its pages: read them back ahead
                 pending.emplace_back((int32_t) in, slot);      // resident once the copy has landed
             }
             if (!swaps.empty()) {
-                cudaEventRecord(adapt_ev, adapt_stream);
+                basalt::core::require_dma_drained(cudaEventRecord(adapt_ev, adapt_stream) == cudaSuccess,
+                                                  "generation adaptive event record");
                 adapt_ev_live = true;
             }
             for (float& v : drive.d.usage) v *= o.adapt_decay;
@@ -216,7 +217,7 @@ int decode(Context& context) {
         int32_t x = (int32_t) tok;
         std::vector<int32_t> drafts((size_t) o.spec, 0);
         std::vector<float> dprob((size_t) o.spec, 1.0f);
-        basalt::core::DraftCumAdapt cum_adapt;
+        basalt::core::DraftCumAdapt cum_adapt(basalt::core::DraftCumTable::Mtp);
         std::vector<int64_t> window_hist((size_t) o.spec + 1, 0);
         // the first window is the last prompt token alone (it produces the first generated token and the MTP's
         // first cell)
@@ -245,7 +246,7 @@ int decode(Context& context) {
             int T = S_mtp;
             if (use_mtp) {
                 T = 1;
-                while (T < S_mtp && basalt::core::draft_keep(dprob.data(), T - 1, cum_adapt.th())) ++T;
+                while (T < S_mtp && cum_adapt.keep(dprob.data(), T - 1)) ++T;
             }
             if (first_window) T = 1;
             bool from_sfx = false;

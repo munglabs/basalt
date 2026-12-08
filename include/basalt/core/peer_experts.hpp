@@ -170,7 +170,8 @@ public:
     bool adapt(const float* usage, const int32_t* res0, int max_swaps, std::string& err);
     void apply_pending(bool wait);
     /// The first half of `apply_pending`: once the evictions' copies landed, queue the incoming experts' copies and
-    /// return without waiting for them (`apply_pending` then lands them).  False when `wait` is off and they are not done.
+    /// return without waiting for them (`apply_pending` then lands them). False only when nonblocking and not ready;
+    /// a CUDA fence failure terminates the engine without teardown rather than publishing uncertain bytes.
     bool issue_pending(bool wait);
     bool has_pending() const { return !pending_.empty() || !evicting_.empty(); }
     /// The residency indices (layer * n_expert + expert) of the experts the peer is taking in: the last round's picks
@@ -238,6 +239,8 @@ private:
     /// `off` is the RAM place the victim is copied to, or `kHasPlace` when the victim already has one
     static constexpr uint64_t kHasPlace = ~0ull;
     struct Evict { int32_t layer, in, out, slot; uint64_t off; };
+    bool evict_abort_pending_ = false; // no event: retain reservations until a successful stream drain
+    bool abort_evictions();
     std::vector<Evict> evicting_;                     ///< exclusive swaps whose victim is still being copied to RAM
     cudaEvent_t evict_ev_ = nullptr;
     int64_t resident_ = 0, entries_ = 0, experts_ = 0, swaps_ = 0;
