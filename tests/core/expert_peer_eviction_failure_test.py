@@ -36,7 +36,7 @@ struct Source {
     uint8_t mem[4]{};
     std::vector<uint64_t> returned;
     bool has_resident(int, int e) const { return e < 2; }
-    uint8_t* spare_take(int, int e, uint64_t& off) { off = e; return &mem[e]; }
+    uint8_t* spare_take(int, uint64_t& off, int e) { off = e; return &mem[e]; }
     void spare_return(int, uint64_t off) { returned.push_back(off); }
 };
 struct Swap { int layer, in, out; };

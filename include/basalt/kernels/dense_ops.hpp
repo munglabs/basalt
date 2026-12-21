@@ -160,12 +160,12 @@ void candidate_path(const float* lp_rows, int stride, int top, const float* h, c
                     const SelectorRows& sel = {});
 size_t candidate_path_pair_floats(int n, int top);
 /// candidate_path for `nslots` blocks in one launch: slot s takes lp_rows + s * lp_slot, h + s * h_slot, anchor + s *
-/// anchor_slot and writes ids / conf at s * out_slot; every slot's result is that of its own candidate_path call (the
-/// default `draw`: no sampling, no q outputs).
+/// anchor_slot and writes ids / conf at s * out_slot; every slot's result is that of its own candidate_path call.
+/// When `draws` is non-null, slot s uses device array entry `draws[s]` (else default argmax draw, no q outputs).
 void candidate_path_slots(const float* lp_rows, int stride, int top, const float* h, const uint16_t* pred,
                           const uint16_t* succ, int rank, const int32_t* anchor, int n, int32_t* ids, float* conf, int nslots,
                           int64_t lp_slot, int64_t h_slot, int64_t anchor_slot, int64_t out_slot, void* stream,
-                          const SelectorRows& sel = {});
+                          const SelectorRows& sel = {}, const CandidateDraw* draws = nullptr);
 
 /// Compact UBTree proposal (up to 32 nodes, node 0 = anchor) built on the GPU from depth-conditioned bigram scores.
 struct DraftTree {
@@ -178,9 +178,12 @@ struct DraftTree {
 };
 
 /// Build a best-first `n_nodes`-node UBTree (<= 32) from `max_depth` candidate rows (top <= 64) and depth scales.
+/// `pairs` (device, candidate_path_pair_floats(max_depth, top), or null): scratch for every candidate pair's selector
+/// dot, all computed at once; the tree is then built from them in a few microseconds instead of one block computing
+/// each node's dots as it expands it. The same tree either way, bit for bit.
 void candidate_tree(const float* lp_rows, int stride, int top, const float* h, const uint16_t* pred, const uint16_t* succ,
                     int rank, const int32_t* anchor, int max_depth, int n_nodes, DraftTree* out, void* stream,
-                    const float* u_scale = nullptr, const float* c_scale = nullptr);
+                    const float* u_scale = nullptr, const float* c_scale = nullptr, float* pairs = nullptr);
 
 /// Compact accepted tree path rows (`path[k] -> k` for `k = 1..L-1`, `path[k] >= k`) in `dacc` and all GDN `rec_*` buffers
 /// in a single kernel launch.

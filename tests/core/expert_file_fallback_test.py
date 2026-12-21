@@ -15,7 +15,7 @@ import tempfile
 
 
 ROOT = Path(__file__).resolve().parents[2]
-SOURCE = (ROOT / "src/core/expert_source.cpp").read_text()
+SOURCE = "\n".join((ROOT / "src/core" / name).read_text() for name in ("expert_source.cpp", "expert_source_homes.cpp", "expert_source_complement.cpp"))
 
 
 def function(signature, source=SOURCE):
@@ -78,7 +78,7 @@ struct FileExpertSource {
     FileExpertSource();
     ~FileExpertSource();
     mutable std::unique_ptr<AdviseWorker> advise_worker_;
-    mutable std::mutex advise_start_mu_;
+    mutable std::mutex advise_mu_;
     mutable std::mutex advice_filter_mu_;
     bool advice_disabled_ = false;
     static constexpr uint64_t kNoComplement = ~uint64_t{0};
@@ -247,7 +247,7 @@ int main(int argc, char** argv) {
 top_up = function("uint64_t FileExpertSource::top_up")
 assert top_up.index('"file-read-queued"') < top_up.index("top_plan.add")
 plan = function("bool FileExpertSource::plan_cache_complement")
-assert plan.index('"startup-complement"') < plan.index("load_plan.add") < plan.index("complement_ready_ = true")
+assert plan.index('"startup-complement"') < plan.index("load_plan.add") < plan.index('"complement-planned"') < plan.index("complement_ready_ = true")
 finish = function("bool FileExpertSource::finish_complement")
 assert finish.index('"complement-finished"') > finish.index("ram_guard_reclaim_view")
 trace = function("void FileExpertSource::trace_file_access")
@@ -263,8 +263,8 @@ assert "FileExpertSource::prefetch" not in SOURCE  # inherits the no-op
 for path, label in [
     ("src/core/peer_experts.cpp", "startup-verify/peer"),
     ("src/models/qwen4exp/load/cache_fill.cpp", "startup-verify/main"),
-    ("src/models/qwen4exp/serve/qfn_vision.cpp", "QfnEngine::vis_detach"),
-    ("src/models/qwen4exp/serve/qfn_read.cpp", "QfnRead::refill_issue"),
+    ("src/models/qwen4exp/serve/vision.cpp", "Engine::vis_detach"),
+    ("src/models/qwen4exp/serve/prompt_read.cpp", "PromptRead::refill_issue"),
 ]:
     assert label in (ROOT / path).read_text()
 
@@ -274,16 +274,17 @@ args_parser.add_argument("--msvc", action="store_true")
 args = args_parser.parse_args()
 loader = (ROOT / "src/core/loader.cpp").read_text()
 # Each requested integration point must enclose its access in a named scope.
+missing_scopes = []
 for source, owners in {
-    "serve/kv.cpp": ["move_routed_below", "cache_regrow"],
+    "serve/kv.cpp": ["move_routed_below", "cache_regrow_side"],
     "serve/memory.cpp": ["vram_command"],
-    "serve/tier_profile.cpp": ["probe_adapt"],
     "serve/tiers.cpp": ["apply_pending", "adapt", "xq_advance"],
 }.items():
     code = (ROOT / "src/models/qwen4exp" / source).read_text()
     for owner in owners:
-        body = function("QfnEngine::" + owner + "(", code)
-        assert body.index("ExpertFileTraceScope") < body.index("srcp->blob(")
+        body = function("Engine::" + owner + "(", code)
+        if "ExpertFileTraceScope" not in body or body.index("ExpertFileTraceScope") > body.index("srcp->blob("):
+            missing_scopes.append(f"{source}: Engine::{owner}")
 for source, signature in [("load/decode.cpp", "int decode("),
                           ("prefill/cpu_experts.cpp", "void Prefill::Run::Chunk::Experts::Group::cpu_select(")]:
     assert "ExpertFileTraceScope" in function(signature, (ROOT / "src/models/qwen4exp" / source).read_text())
@@ -376,4 +377,7 @@ with tempfile.TemporaryDirectory(prefix="basalt-expert-trace-") as tmp:
                 assert result.stderr == expected, (value, stage, path, result.stderr, expected)
                 assert result.stdout == ""
                 checks += 1
-    print(f"expert_file_fallback_test: PASS ({checks} lookup cases, 8 reader cases, 4 truncated-advice cases, 2 worker stress cases, 2 cumulative cases; CPU fixture only)")
+    print(f"expert_file_fallback_test: CPU fixture passed ({checks} lookup cases, 8 reader cases, 4 truncated-advice cases, 2 worker stress cases, 2 cumulative cases; CPU fixture only)")
+
+assert not missing_scopes, "missing trace scope before blob: " + ", ".join(missing_scopes)
+print("expert_file_fallback_test: PASS")

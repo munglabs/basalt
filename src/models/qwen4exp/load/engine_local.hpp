@@ -33,8 +33,9 @@
 #include "basalt/core/spin_wait.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
 #include "basalt/core/staged_copy.hpp"
-#include "basalt/models/qwen4exp/kernels/mrope.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
+#include "basalt/models/qwen4exp/kernels/tp_allreduce.hpp"
+#include "basalt/models/qwen4exp/kernels/mrope.hpp"
 #include "basalt/core/weights.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 
@@ -174,44 +175,72 @@ struct GpuStage {
     int32_t* d_res = nullptr;                            ///< the residency table on its device
     basalt::core::Verifier ver;
     basalt::core::Verifier ver_b;                        ///< the second chain's verifier (pipelined windows)
+    uint64_t window_arena_planned = 0;                   ///< verify device arena bytes this stage's cache was sized for
     basalt::prefill::Prefill sp;
     cudaStream_t adapt_stream = nullptr;
     cudaEvent_t adapt_ev = nullptr;
     bool adapt_live = false;                             ///< swaps of this request are in flight on it
     int32_t* mrope = nullptr;                            ///< --vision: the image-position table on its device
 };
-struct PromptStageCudaOps {
-    int get_device(int& d) { return cudaGetDevice(&d); }
-    int set_device(int d) { return cudaSetDevice(d); }
-    int synchronize() { return cudaDeviceSynchronize(); }
-    const char* describe(int code) { return cudaGetErrorString((cudaError_t) code); }
-    [[noreturn]] void fail_closed(const std::string& error) {
-        basalt::log::error("basalt generate", "%s; device state untrusted", error.c_str());
-        std::exit(1);
+
+/// 2-GPU Tensor Parallelism peer (Rank 1 on GPU 1, paired with Rank 0 on GPU 0).
+/// Keeps `stages` empty so layer-split, peer, and 1-GPU paths stay untouched.
+struct TpPeer {
+    bool active = false;
+    int dev = 1;
+    basalt::core::ModelGeometry g_full;                  ///< unsharded model geometry (before TP=2 sharding)
+    basalt::core::WeightTable wt;
+    void* arena = nullptr;
+    void* shard_buf0 = nullptr;                          ///< Rank 0 D2D-sliced GDN arena weights
+    void* shard_buf1 = nullptr;                          ///< Rank 1 D2D-sliced GDN arena weights
+    basalt::core::NativeDense dense;
+    void* i8 = nullptr;                                  ///< Rank 1 TP-sharded dense_i8 block
+    void* i8_q8_1 = nullptr;                             ///< Rank 1 decode activation scratch
+    basalt::core::SessionState ss;
+    void* sbuf = nullptr;
+    cudaStream_t stream = nullptr;
+    basalt::core::ExpertCache cache;
+    std::vector<std::pair<int32_t, int32_t>> profile;    ///< Rank 1's 50% snake-interleaved experts
+    std::vector<int32_t> host_res;                       ///< Rank 1 residency [n_layers * n_expert]
+    int32_t* d_res = nullptr;                            ///< Rank 1 device residency
+    basalt::core::Verifier ver;
+    basalt::prefill::Prefill sp;
+    // LM Head split: Rank 0 owns [0, head_r0), Rank 1 owns [head_r0, n_vocab)
+    void* head_w = nullptr;                              ///< Rank 1 head_i8 slice [head_r1][n_embd] + scales
+    float* head_logits = nullptr;                        ///< Rank 1 local logits [max_T * head_r1]
+    float* head_xfer = nullptr;                          ///< TpLink::Host: rank 1's logits rows for rank 0, mapped pinned [max_T * head_r1]
+    int head_r0 = 0;                                     ///< Rank 0 rows (multiple of 128)
+    int head_r1 = 0;                                     ///< Rank 1 rows (n_vocab - head_r0, multiple of 128)
+    // PLE on Rank 1
+    std::vector<float> ple_emb_host;
+    float* ple_emb_dev = nullptr;
+    float* ple_scratch = nullptr;
+    int32_t* mrope = nullptr;
+    // All-Reduce sync handles (rank 0 and rank 1) over `link`
+    basalt::kernels::TpLink link = basalt::kernels::TpLink::P2P;
+    basalt::kernels::TpSync dec_sync[2];
+    basalt::kernels::TpSync pf_sync[2];
+    bool sync_ready = false;
+    // Rank 1 batch slot sessions (parallel to bslot_ss[0])
+    std::vector<SlotSession> bslot_ss;
+    // Persistent worker thread for Rank 1 prefill
+    JobRunner pf_runner;
+
+    ~TpPeer() {
+        if (sync_ready) {
+            basalt::kernels::tp_sync_free(dec_sync);
+            basalt::kernels::tp_sync_free(pf_sync);
+            sync_ready = false;
+        }
+        if (head_xfer != nullptr) cudaFreeHost(head_xfer);
     }
 };
-
 /// One stage of a prompt-time layer split over the expert tier cards: for a long prompt the main card reads layers
 /// [0, b1) of every chunk and hands the chunk on, each tier card's stage reads the next block of layers of it while the
 /// cards before read the next chunks, and the main card reads the last chunk's later layers itself once the stages have
 /// given their layers' state back.  A stage's dense weights (an image in pinned RAM), session and prompt buffers live in
 /// its tier's last slots, lent for the prompt and refilled after it, so outside a prompt the tier is as before.
 struct PromptStage {
-    PromptStage() = default;
-    PromptStage(const PromptStage&) = delete;
-    PromptStage& operator=(const PromptStage&) = delete;
-    ~PromptStage() {
-        struct Ops : PromptStageCudaOps {
-            void reset(PromptStage& st) { st.sp.reset(); }
-            int clear(PromptStage& st) {
-                return basalt::kernels::mrope_table_release(st.dev, st.mrope) ? cudaSuccess : cudaErrorInvalidDevice;
-            }
-            int free(PromptStage& st) { return cudaFree(st.mrope); }
-        } ops;
-        release_prompt_stage_positions(*this, ops);
-    }
-    int32_t* mrope = nullptr;             ///< stable storage outside the expert-slot loan
-    int64_t mrope_cells = 0;
     int dev = -1;
     size_t tier_at = 0;                   ///< its tier among the expert tiers (0: the first)
     basalt::core::PeerExperts* tier = nullptr;
@@ -233,6 +262,25 @@ struct PromptStage {
     int64_t lent_slots = 0;
     uint8_t* buf = nullptr;               ///< the read's prompt buffers, `buf_bytes` long, below its session
     uint64_t buf_bytes = 0;
+    int32_t* mrope = nullptr;
+    int64_t mrope_cells = 0;
+
+    ~PromptStage() {
+        struct Ops {
+            int get_device(int& d) { return cudaGetDevice(&d); }
+            int set_device(int d) { return cudaSetDevice(d); }
+            int synchronize() { return cudaDeviceSynchronize(); }
+            void reset(PromptStage& st) { st.sp.reset(); }
+            int clear(PromptStage& st) { return basalt::kernels::mrope_table_release(st.dev, st.mrope) ? cudaSuccess : cudaErrorInvalidDevice; }
+            int free(PromptStage& st) { return cudaFree(st.mrope); }
+            const char* describe(int code) { return cudaGetErrorString((cudaError_t) code); }
+            [[noreturn]] void fail_closed(const std::string& error) {
+                basalt::log::error("basalt generate", "%s", error.c_str());
+                std::exit(1);
+            }
+        } ops;
+        release_prompt_stage_positions(*this, ops);
+    }
 };
 
 void drive_pool(void* user, const float* x_f, const int32_t* ids, const float* weights, int64_t n_embd, int64_t k,

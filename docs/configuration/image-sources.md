@@ -12,6 +12,10 @@ from this machine. A [document](documents.md) named by URL or path follows the s
 Limits for every source: 32 MiB and 64 megapixels per image, 60 s per read, regular files only, 1 GiB of files per request.
 Videos follow the same rules, with 1 GiB per video and per request.
 
+**Earlier pictures:** a picture from the last user message on, which the model has not replied after, is refused when it cannot be read.
+An earlier one that no longer reads (a file gone, a link expired, bytes the encoder refuses) becomes `[image omitted: it could not be
+read]` in the prompt, with a warning in the log, so the conversation goes on. A source the policy below refuses is refused in any turn.
+
 `--max-image-pixels N` (or `"max-image-pixels": N` in the config's `server` block) caps the **final image canvas**
 for `qwen4exp` models with vision enabled, on both dynamic and sidecar encoders. Other architectures are rejected.
 N must be at least 65,536 (the model's 64-cell minimum); the effective budget is rounded down to whole 32×32-pixel
@@ -25,8 +29,7 @@ canvas for `qwen4exp` models with vision enabled, on both dynamic and sidecar en
 rejected. N must be at least 256 (the model's 64-cell minimum as an 8×8 square); each side is rounded down to whole
 32×32-pixel cells and the resize approximately preserves aspect ratio; extreme aspect ratios and tight combined
 budgets can require more distortion to meet the minimum grid. With `--max-image-pixels` the two bounds
-compose: the canvas stays inside both. For production image serving use `--max-image-edge 1024`: every picture then
-reads at most a 1024×1024 canvas (1024 merged tokens) whatever its source size. The default leaves the model's
+compose: the canvas stays inside both. The default leaves the model's
 geometry unchanged, and the independent 64 Mi-pixel source safety limit still applies before decoding. Video frames
 use their own budget. For native direct calls the corresponding engine or sidecar argument is
 `--image-canvas-max-edge N`.

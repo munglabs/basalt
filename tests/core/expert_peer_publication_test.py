@@ -40,7 +40,7 @@ int cudaStreamSynchronize(int) { return sync_err; }
 int cudaMemcpyAsync(void*,const void*,size_t,int,int) { return 0; }
 struct On { explicit On(int) {} };
 namespace basalt::core { struct ExpertFileTraceScope { explicit ExpertFileTraceScope(const char*) {} }; }
-namespace basalt::log { template<class... T> void warn(const char*,const char*,T...) {} }
+namespace basalt::log { template<class... T> void warn(const char*,const char*,T...) {} template<class... T> void error(const char*,const char* fmt,T... args) { std::fprintf(stderr, fmt, args...); } }
 namespace basalt::kernels::cpu {
 struct Layout { size_t blob_size(int,int) const { return 1; } };
 const Layout& expert_layout() { static Layout l; return l; }
@@ -100,6 +100,6 @@ with tempfile.TemporaryDirectory(prefix='basalt-peer-publish-') as d:
     subprocess.run(['c++','-std=c++17','-Wall','-Wextra','-Werror',str(cpp),'-o',str(exe)],check=True)
     for mode in ('record', 'sync', 'query-error', 'teardown'):
         result = subprocess.run([str(exe), mode], capture_output=True, text=True)
-        assert result.returncode == 1 and 'fatal' in result.stderr and 'DESTRUCTOR RAN' not in result.stderr and 'CACHE FREED' not in result.stderr, (mode,result)
+        assert result.returncode == 1 and 'terminating without teardown' in result.stderr and 'DESTRUCTOR RAN' not in result.stderr and 'CACHE FREED' not in result.stderr, (mode,result)
     subprocess.run([str(exe),'ready'],check=True,capture_output=True)
 print('expert_peer_publication_test: PASS (4 fail-stop cases; not-ready and completion; caller checks)')

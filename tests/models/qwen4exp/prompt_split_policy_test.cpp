@@ -1,7 +1,10 @@
 #include "models/qwen4exp/serve/prompt_split_policy.hpp"
 
 #include <cstdio>
+#include <cstdlib>
 #include <vector>
+#include <memory>
+#include <string>
 
 using basalt::models::qwen4exp::serve::split_experts_backed;
 using basalt::models::qwen4exp::serve::SplitExpertStage;
@@ -85,6 +88,48 @@ int main() {
     check(!split_experts_backed(layers, experts, main, -1, peers, in_ram), "invalid main boundary refused");
     peers.push_back({nullptr, 0});
     check(!backed(), "missing peer table refused");
+
+    // The selected slot table stays registered until all peer work is drained.
+    using namespace basalt::models::qwen4exp::serve;
+    std::vector<int32_t> source(2 * 68 * 3), selected;
+    for (size_t i = 0; i < source.size(); ++i) source[i] = (int32_t) i;
+    check(split_positions(source, 68, 0, 0, 4, selected) && selected[0] == 0,
+          "identity table selected for a text-only request");
+    check(split_positions(source, 68, 68, 1, 4, selected) && selected[0] == source[68 * 3] &&
+          selected.back() == source.back(), "complete image slot range copied including earlier cells");
+    check(!split_positions(source, 68, -1, 1, 4, selected), "unrepresentable released range declines");
+    bool no_split = false, called = false;
+    check(split_read_positions(SplitPositions::Declined, no_split, [&] { called = true; return true; }) &&
+          no_split && called, "decline reads on the main device");
+    called = false;
+    check(!split_read_positions(SplitPositions::Error, no_split, [&] { called = true; return true; }) &&
+          !called, "upload error never dispatches");
+    struct PositionStage { int dev; bool selected = false, pending = false; };
+    struct PositionOps {
+        int current = 0, uploads = 0; bool unsafe = false;
+        int get_device(int& d) { d = current; return 0; }
+        int set_device(int d) { current = d; return 0; }
+        int synchronize() { return 0; }
+        int upload(PositionStage&) { ++uploads; return 0; }
+        int wait_upload() { return 0; }
+        int select(PositionStage& st) { st.selected = true; return 0; }
+        int clear(PositionStage& st) { unsafe |= st.pending; st.selected = false; return 0; }
+        const char* describe(int) { return "error"; }
+        [[noreturn]] void fail_closed(const std::string&) { std::abort(); }
+    } position_ops;
+    std::vector<std::unique_ptr<PositionStage>> position_stages;
+    position_stages.push_back(std::make_unique<PositionStage>(PositionStage{1}));
+    position_stages.push_back(std::make_unique<PositionStage>(PositionStage{2}));
+    std::string position_error;
+    check(split_upload_positions(position_stages, position_ops, position_error) == SplitPositions::Ready &&
+          position_ops.uploads == 2 && position_stages[0]->selected && position_stages[1]->selected &&
+          position_ops.current == 0, "each peer selects the request table and restores the caller device");
+    for (auto& st : position_stages) st->pending = true;
+    check(position_stages[0]->selected && position_stages[1]->selected, "tables stay selected during peer work");
+    for (auto& st : position_stages) st->pending = false; // modeled completion of peer tasks
+    split_clear_positions(position_stages, position_ops);
+    check(!position_ops.unsafe && !position_stages[0]->selected && !position_stages[1]->selected &&
+          position_ops.current == 0, "completed peers clear tables and restore the caller device");
 
     // CPU fault injection for the cleanup dispatch used by read_split, without CUDA calls.
     struct Stage { int waits = 0; bool succeeds = true; };

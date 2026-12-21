@@ -1,5 +1,6 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "context.hpp"
+#include "basalt/core/dma_fail_stop.hpp"
 
 namespace basalt::models::qwen4exp::generate {
 
@@ -172,11 +173,22 @@ int decode(Context& context) {
                     swaps.push_back({cand[i].first - vict[i].first, (int32_t) l, cand[i].second, vict[i].second});
                 }
             }
+            {
+                const auto& lay_sw = basalt::kernels::cpu::expert_layout();
+                const uint64_t* soff = xcache.slot_offsets();
+                swaps.erase(std::remove_if(swaps.begin(), swaps.end(), [&](const Swap& s) {
+                    if (!lay_sw.has_per_expert(s.layer) || soff == nullptr) return false;
+                    const int32_t sl = host_res[(size_t) s.layer * g.n_expert + s.out];
+                    if (sl < 0) return true;
+                    const uint64_t cap = (sl + 1 < xcache.full_slots() ? soff[sl + 1] : (uint64_t) xcache.full_bytes()) - soff[sl];
+                    return lay_sw.blob_size(s.layer, s.in) > cap;
+                }), swaps.end());
+            }
             std::sort(swaps.begin(), swaps.end(), [](const Swap& a, const Swap& b) { return a.gain > b.gain; });
             if ((int) swaps.size() > o.adapt_swaps) swaps.resize((size_t) o.adapt_swaps);
-            const auto copy_back = [&](int32_t layer, int32_t slot, uint8_t* dst) -> bool {
-                return cudaMemcpyAsync(dst, xcache.device_slot(slot),
-                                       (size_t) basalt::kernels::cpu::expert_layout().blob_bytes(layer),
+            const auto copy_back = [&](int32_t layer, int32_t out, int32_t slot, uint8_t* dst) -> bool {
+                const size_t nbytes = (size_t) basalt::kernels::cpu::expert_layout().blob_size(layer, out);
+                return cudaMemcpyAsync(dst, xcache.device_slot(slot), nbytes,
                                        cudaMemcpyDeviceToHost, adapt_stream) == cudaSuccess;
             };
             if (!resident_stage_swaps(src, host_res, g.n_expert, swaps, copy_back,
@@ -189,16 +201,12 @@ int decode(Context& context) {
                 const size_t in = (size_t) s.layer * g.n_expert + s.in, out = (size_t) s.layer * g.n_expert + s.out;
                 const int32_t slot = host_res[out];
                 const uint8_t* b = srcp->blob(s.layer, s.in);
-                // asynchronous: the copies run while the MTP drafts; the next window waits for them
-                // Every victim in the batch was staged already. A partial refill cannot
-                // safely commit all those exchanges, so fail-stop rather than publish it.
-                basalt::core::require_dma_drained(slot >= 0 && b != nullptr,
-                                                  "generation adaptive refill source");
+                // A partial refill cannot safely commit the staged exchange batch.
+                basalt::core::require_dma_drained(slot >= 0 && b != nullptr, "generation adaptive refill source");
                 basalt::core::require_dma_drained(
                     cudaMemcpyAsync(xcache.device_slot(slot), b,
                         (size_t) basalt::kernels::cpu::expert_layout().blob_size(s.layer, s.in),
-                        cudaMemcpyHostToDevice, adapt_stream) == cudaSuccess,
-                    "generation adaptive refill enqueue");
+                        cudaMemcpyHostToDevice, adapt_stream) == cudaSuccess, "generation adaptive refill enqueue");
                 host_res[out] = basalt::core::kNotResident;   // evicted now: the CPU computes it meanwhile
                 srcp->prefetch(s.layer, s.out);   // a file-backed arena released its pages: read them back ahead
                 pending.emplace_back((int32_t) in, slot);      // resident once the copy has landed

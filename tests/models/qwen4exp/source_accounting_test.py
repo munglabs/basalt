@@ -10,9 +10,9 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[3]
 MODEL = ROOT / "src/models/qwen4exp"
-state = (MODEL / "serve/qfn_engine.hpp").read_text()
-finish = (MODEL / "serve/qfn_commands.cpp").read_text()
-start = finish.index("void QfnEngine::report_source_counts(")
+state = (MODEL / "serve/engine.hpp").read_text()
+finish = (MODEL / "serve/commands.cpp").read_text()
+start = finish.index("void Engine::report_source_counts(")
 opening = finish.index("{", start)
 depth, end = 1, opening + 1
 while depth:
@@ -28,10 +28,11 @@ load = (MODEL / "load/prompt_split.cpp").read_text()
 assert load.index("if (!step(err))") < load.index("return dispatch(context)")
 dispatch = (MODEL / "load/dispatch.cpp").read_text()
 assert "serve::run(" in dispatch
-commands = (MODEL / "serve/qfn_commands.cpp").read_text()
-assert commands.index("QfnEngine engine(context)") < commands.index("engine.serve()")
-assert "report_expert_source_counts(dc.hits)" in (ROOT / "src/program/serve/session_engine.cpp").read_text()
-assert "report_expert_source_counts(sl.sum_hits + lc.hits)" in (ROOT / "src/program/serve/batch_round.cpp").read_text()
+commands = finish
+assert commands.index("Engine engine(context)") < commands.index("engine.serve()")
+assert "e_.report_source_counts(hits)" in (MODEL / "serve/session.cpp").read_text()
+assert "report_expert_source_counts(dc.hits)" in (ROOT / "src/program/serve/session_runtime.hpp").read_text()
+assert "report_expert_source_counts(sl.sum_hits + lc.hits)" in (ROOT / "src/program/serve/slot_window.cpp").read_text()
 # The check still compares the GPU bytes with the source after the load pass.
 cache = (MODEL / "load/cache_fill.cpp").read_text()
 assert "xcache.verify_slot(" in cache and "srcp->blob(profile[0].first, profile[0].second)" in cache
@@ -53,10 +54,10 @@ struct Source {
     int64_t exchanges() const { return 0; }
 };
 struct Context { Source& src; Source* srcp; };
-struct QfnEngine {
+struct Engine {
     Source& src;
     Source* srcp;
-    explicit QfnEngine(Context& context) : src(context.src), srcp(context.srcp),
+    explicit Engine(Context& context) : src(context.src), srcp(context.srcp),
 ''' + initializers + " {}\n" + fields + "};\n" + report + r'''
 int main(int argc, char** argv) {
     if (argc != 2) return 1;
@@ -67,7 +68,7 @@ int main(int argc, char** argv) {
     if (mode == 2) { s.bytes = 2764816; s.ready = false; }
     const Source baseline = s;
     Context ctx{s, &s};
-    QfnEngine runtime(ctx);
+    Engine runtime(ctx);
     runtime.report_source_counts(7);
     // Mode 2 models pre-planning mapped lookups/copies without complement lookup counts.
     s.ram += 3; s.files += mode == 2 ? 0 : 2; s.bytes += 5529632;

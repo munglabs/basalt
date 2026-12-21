@@ -5,6 +5,7 @@ from unittest import mock
 
 from serve.config import build_parser, max_image_edge
 from serve.engine.vision import EngineVision, Vision
+from serve.engine.media_file import MEDIA_HEAD, MEDIA_MAGIC
 from serve.tests.test_config import parse
 
 
@@ -93,7 +94,10 @@ class ImageEdgeLimit(unittest.TestCase):
             v._enc = enc
             for _ in range(2):
                 combined, counts = v.encode([b"img"])     # the second is a cache hit: the sidecar is not asked again
-                self.assertEqual((combined.read_bytes(), counts), (b"sve", [7]))
+                data = combined.path.read_bytes()
+                magic, parts, rows, reserved, identity = MEDIA_HEAD.unpack_from(data)
+                self.assertEqual((magic, parts, rows, reserved, data[MEDIA_HEAD.size:], counts),
+                                 (MEDIA_MAGIC, 1, 0, 0, b"sve", [7]))
             self.assertEqual(len(calls), 1)
         finally:
             v.close()

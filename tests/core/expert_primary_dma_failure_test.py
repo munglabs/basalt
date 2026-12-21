@@ -32,7 +32,7 @@ struct FileExpertSource {
     bool resident[4]{true,true,false,false};
     bool complement_ready() const { return true; }
     bool has_resident(int,int e) const { return resident[e]; }
-    uint8_t* spare_take(int,int e,uint64_t& off) { off=e; return &data[e]; }
+    uint8_t* spare_take(int,uint64_t& off,int e) { off=e; return &data[e]; }
     void spare_return(int,uint64_t) { ++returned; std::fprintf(stderr,"RETURNED\n"); }
     bool spare_land(int,int e,uint64_t) { ++landed; resident[e]=true; return true; }
     void spare_release(int,int e) { assert(resident[e]); resident[e]=false; }

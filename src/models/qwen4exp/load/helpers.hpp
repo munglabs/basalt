@@ -1,3 +1,4 @@
+#include "basalt/core/dma_fail_stop.hpp"
 #pragma once
 
 #include "basalt/core/dma_fail_stop.hpp"
@@ -34,9 +35,20 @@ using engine_local::peer_hot_share_order;
 std::string gib_text(uint64_t bytes);
 int fatal_start_error(const std::string& text);
 std::string vram_free_note();
+// A checkpoint's bytes over every session (the primary, then each stage's) and each session's part the checkpoint pool
+// reserves page-locked blocks of (0: none, for a session whose sizes are unknown or a part too small to pool).
+void checkpoint_parts(const basalt::core::ModelGeometry& g, const basalt::core::SessionState& ss,
+                      const std::vector<std::unique_ptr<GpuStage>>& stages, uint64_t& bytes, std::vector<uint64_t>& parts);
 bool for_each_index_name(const basalt::core::FileRange& index, const std::function<void(const std::string&)>& f);
+/// The tensors the weight arena leaves out because another copy serves them: the native shards' projections, those the pack
+/// holds as int8 copies (meta.dense_i8), the head and the token embedding; a PLE key the dense index holds in BF16 stays.
+/// The start's arena and --gpu-plan's count.
+bool arena_skip(const std::vector<std::string>& shards, const basalt::core::Json& meta, const basalt::core::PackFiles& pack,
+                std::set<std::string>& skip, std::string& err);
 int argmax(const std::vector<float>& v);
 double pcie_frac_for_gbps(double gbps, double base);
+int adapt_swaps_for_gbps(double gbps, int base, int floor);
+int64_t stream_all_min_for_gbps(double gbps, int64_t base, int64_t cap);
 double link_gbps(bool reproducible, std::string* how = nullptr);
 
 // The resident RAM mode and the adaptive tier.  A swap copies `in` (held in RAM) into the slot of `out` (held only
@@ -45,7 +57,7 @@ double link_gbps(bool reproducible, std::string* how = nullptr);
 // them into `in`'s place in RAM.  The RAM copy then again holds exactly the experts no core slot does, and no swap
 // reads the file.  Swaps that need no exchange (`out` in the lend region is held in RAM already; or `in` is not) go
 // on as before; ones beyond the buffers' room wait for a later round.  Runs on the adaptive tier's thread while the
-// GPU commits and drafts: `copy_back(layer, slot, dst)` queues the copy of a slot of the layer's own cache (a layer
+// GPU commits and drafts: `copy_back(layer, out, slot, dst)` queues the copy of a slot of the layer's own cache (a layer
 // split keeps one cache per card) into the buffer, and `wait` waits for every queued copy before the refills are queued.
 template <class Swap, class CopyBack, class Wait>
 bool resident_stage_swaps(basalt::core::FileExpertSource& src, const std::vector<int32_t>& host_res, int64_t n_expert,
@@ -54,15 +66,15 @@ bool resident_stage_swaps(basalt::core::FileExpertSource& src, const std::vector
     std::vector<basalt::core::FileExpertSource::ExchangeRequest> staged;
     std::vector<Swap> kept;
     kept.reserve(swaps.size());
+    const auto& lay = basalt::kernels::cpu::expert_layout();
     for (const Swap& s : swaps) {
         if (!src.has_resident(s.layer, s.in) || src.has_resident(s.layer, s.out)) { kept.push_back(s); continue; }
-        const auto& layout = basalt::kernels::cpu::expert_layout();
-        if (layout.blob_size(s.layer, s.in) != layout.blob_size(s.layer, s.out)) continue;
+        if (lay.has_per_expert(s.layer) && lay.blob_size(s.layer, s.out) > lay.blob_size(s.layer, s.in)) continue;
         const int64_t q = (int64_t) staged.size();
         if (q >= src.exchange_capacity()) continue;
         const int32_t slot = host_res[(size_t) s.layer * (size_t) n_expert + (size_t) s.out];
         if (slot < 0) continue;
-        if (!copy_back(s.layer, slot, src.exchange_buffer(q))) {
+        if (!copy_back(s.layer, s.out, slot, src.exchange_buffer(q))) {
             basalt::core::require_dma_drained(wait(), "generation exchange rollback");
             return false;
         }

@@ -32,6 +32,55 @@ int main() {
         // an unplaced expert without a RAM copy does not count either
         CHECK(image_lend_floor({-1, 3}, {0, 1}, 10) == 0);
     }
+    // a layer split's encode reads one card's rows alone: the other stages' slot numbers (their own caches) that fall
+    // inside this cache's range must not raise its floor, and neither must a row without a RAM copy outside the range
+    {
+        const std::vector<int32_t> slot_of = {2, 3, 1, 8};   // rows 0-1 main card, rows 2-3 another cache's
+        const std::vector<uint8_t> in_ram = {0, 1, 1, 0};
+        CHECK(image_lend_floor(slot_of, in_ram, 10) == 9);                       // every row: row 0's slot 2, row 3's 8
+        CHECK(image_lend_floor_rows(slot_of, in_ram, 10, 0, 2) == 3);            // main card's rows only
+        CHECK(image_lend_floor_rows(slot_of, in_ram, 10, 0, 0) == 0);            // no rows: nothing pins
+        // an empty in_ram means every expert has a RAM copy: still nothing pins
+        CHECK(image_lend_floor_rows(slot_of, {}, 10, 0, 2) == 0);
+        // a range past the table is clamped, never read out of bounds
+        CHECK(image_lend_floor_rows(slot_of, in_ram, 10, 0, 99) == 9);
+    }
+    // lendable room: RAM floor or prompt loan first; file-backed refill opens the whole live cache when no prompt loan
+    // covers a tail without RAM copies (e.g. a split's main card keeping its own prompt buffers)
+    {
+        CHECK(image_lend_room(5000, 5000, -1, false) == 0);
+        CHECK(image_lend_room(5000, 5000, -1, true) == 5000);
+        CHECK(image_lend_room(5000, 5000, 879, false) == 4121);
+        CHECK(image_lend_room(5000, 3000, -1, false) == 2000);
+        CHECK(image_lend_room(5000, 3000, 4000, false) == 2000);
+        CHECK(image_lend_room(5000, 3000, 1000, false) == 4000);
+        CHECK(image_lend_room(0, 0, -1, true) == 0);
+        // oversized image (> live): usable capacity still reports all live slots under file_refill
+        CHECK(image_lend_room(445, 445, -1, true) == 445);
+    }
+    // spare KV giveback: skip trimming when the live cache already fits the image and regrowth cannot add RAM-backed
+    // tail slots; still trim when the cache is smaller than the image or unplaced RAM experts exist on this card
+    {
+        const std::vector<int32_t> all_resident = {0, 1, -1, -1};
+        const std::vector<uint8_t> no_ram = {0, 0, 0, 0};
+        const std::vector<uint8_t> other_card_ram = {0, 0, 1, 1};
+        const std::vector<uint8_t> main_card_ram = {0, 1, 0, 0};
+        const std::vector<int32_t> unplaced_main = {0, -1, 1, 2};
+        // already fits in RAM-backed room: never trim
+        CHECK(!image_kv_giveback_needed(100, 5000, 200, unplaced_main, main_card_ram, 0, 2, true));
+        // fits live cache, no RAM copies on this card, file_refill on: do not drain spare KV
+        CHECK(!image_kv_giveback_needed(665, 5000, 0, all_resident, no_ram, 0, 2, true));
+        // unplaced RAM experts only on another split stage: regrowth on main card cannot pull them in
+        CHECK(!image_kv_giveback_needed(665, 5000, 0, all_resident, other_card_ram, 0, 2, true));
+        // RAM experts on main card are already placed: regrowth cannot add RAM-backed tail slots
+        CHECK(!image_kv_giveback_needed(665, 5000, 0, all_resident, main_card_ram, 0, 2, true));
+        // unplaced RAM expert on main card: trimming spare KV can regrow RAM-backed tail slots
+        CHECK(image_kv_giveback_needed(665, 5000, 0, unplaced_main, main_card_ram, 0, 2, true));
+        // image larger than live cache: must trim spare KV to grow the cache even without RAM copies
+        CHECK(image_kv_giveback_needed(665, 500, 0, all_resident, no_ram, 0, 2, true));
+        // file_refill off and short of RAM room: must trim
+        CHECK(image_kv_giveback_needed(665, 5000, 0, all_resident, no_ram, 0, 2, false));
+    }
     // idle sessions first, largest spare first; never below keep or the floor; nothing spare is left out
     {
         std::vector<KvHold> h(4);
@@ -135,6 +184,14 @@ int main() {
         std::vector<int64_t> b = {32768}, m = {262144};
         CHECK(is(kv_ceiling(b, m, 100000LL * 1000, linear(b)), 32768 + 99840, 99840LL * 1000));
         CHECK(is(kv_ceiling(b, m, 0, linear(b)), 32768, 0));
+        // the cap: below the session's own ceiling it cuts the cells, floored to the grid (100000 -> 99840), and their bytes;
+        // -1 is the old result; above, nothing
+        CHECK(is(kv_ceiling(b, m, 1LL << 40, linear(b), 100000), 99840, (99840LL - 32768) * 1000));
+        // a session that backs more than the cap keeps its cells and adds no bytes
+        const std::vector<int64_t> over = {131072};
+        CHECK(is(kv_ceiling(over, m, 1LL << 40, linear(over), 100000), 131072, 0));
+        CHECK(is(kv_ceiling(b, m, 1LL << 40, linear(b), -1), 262144, (262144LL - 32768) * 1000));
+        CHECK(is(kv_ceiling(b, m, 1LL << 40, linear(b), 1LL << 40), 262144, (262144LL - 32768) * 1000));
         CHECK(is(kv_ceiling(b, m, 1LL << 40, linear(b)), 262144, (262144LL - 32768) * 1000));   // the whole context fits
         // a context off the grid is reached whole
         m = {40000};
@@ -147,6 +204,10 @@ int main() {
         b = {-1, 4096};
         CHECK(is(kv_ceiling(b, m, 0, linear(b)), 32768 + 4096, 0));
         // the ceiling as the session's INFO facts say it at READY: the device, the bytes still to back, the cells
+        CHECK(basalt::core::elastic_kv_short(99999, 1, 100000));
+        CHECK(basalt::core::elastic_kv_short(99999, 4, 400000));
+        CHECK(!basalt::core::elastic_kv_short(100000, 4, 400000));
+        CHECK(!basalt::core::elastic_kv_short(-1, 1, 100000));
         CHECK(basalt::core::kv_room_word("cuda0", 99840ULL * 1000, 32768 + 99840) == "kv_room=cuda0:99840000:132608");
     }
     if (g_fail == 0) std::printf("image_loan_test: all passed\n");
