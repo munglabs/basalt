@@ -435,6 +435,7 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     if (req.vision) {
         if (!g.vision) return fail("--vision: the pack has no image encoder");
         if (!vis_.stage(pack_, fd_, err)) return fail("vision: " + err);
+        vis_.set_canvas_limits(req.image_canvas_max_pixels, req.image_canvas_max_edge);
         basalt::log::info("basalt mistral5", "image encoder: %.2f GiB staged in page-locked RAM, a picture takes %.2f GiB of the card "
                           "while it is read", (double) vis_.weights_bytes() / (double) kGiB, (double) vis_.region_bytes() / (double) kGiB);
     }

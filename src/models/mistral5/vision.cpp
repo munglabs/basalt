@@ -72,7 +72,8 @@ bool blas_ok(cublasStatus_t s, const char* what, std::string& err) {
 
 }  // namespace
 
-ImagePlan plan_image(int w, int h, int image_size) {
+namespace {
+ImagePlan plan_image_release(int w, int h, int image_size) {
     double fw = w, fh = h;
     const double ratio = std::max(fh / image_size, fw / image_size);
     if (ratio > 1) {   // Python's round: half to even
@@ -82,6 +83,42 @@ ImagePlan plan_image(int w, int h, int image_size) {
     ImagePlan p;
     p.cols = ((int) fw - 1) / kCell + 1;
     p.rows = ((int) fh - 1) / kCell + 1;
+    return p;
+}
+}  // namespace
+
+ImagePlan plan_image(int w, int h, int image_size, int64_t max_pixels, int64_t max_edge) {
+    if (w <= 0 || h <= 0 || image_size <= 0) return {};
+    if (max_pixels == 0 && max_edge == 0) return plan_image_release(w, h, image_size);
+    if (max_pixels < 0 || max_edge < 0) return {};
+    int64_t edge = image_size;
+    if (max_edge > 0) {
+        edge = std::min<int64_t>(edge, (max_edge / kCell) * kCell);
+        if (edge < kCell) return {};
+    }
+    int64_t max_cells = 0;
+    if (max_pixels > 0) {
+        max_cells = max_pixels / (kCell * kCell);
+        if (max_cells < 1) return {};
+    }
+    ImagePlan p = plan_image_release(w, h, (int) edge);
+    if (max_cells > 0 && (int64_t) p.cols * p.rows > max_cells) {
+        // Shrink the effective image size a whole cell at a time, keeping the release's aspect-ratio scaling.
+        int64_t lo = 1, hi = edge / kCell;
+        ImagePlan best{};
+        while (lo <= hi) {
+            const int64_t mid = (lo + hi) / 2;
+            const ImagePlan q = plan_image_release(w, h, (int) (mid * kCell));
+            if ((int64_t) q.cols * q.rows <= max_cells) {
+                best = q;
+                lo = mid + 1;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        if (best.cols < 1) return {};
+        p = best;
+    }
     return p;
 }
 
@@ -128,6 +165,7 @@ struct LayerSlices {
 
 struct ImageEncoder::Impl {
     int W = 0, F = 0, heads = 0, hd = 0, patch = 0, image = 0, layers = 0, E = 0;
+    int64_t max_pixels = 0, max_edge = 0;
     float theta = 1e4f, eps = 1e-5f, text_eps = 1e-5f;
     LayerSlices ls;
     // the global tensors' offsets in `globals`
@@ -181,6 +219,13 @@ struct ImageEncoder::Impl {
 
 ImageEncoder::ImageEncoder() = default;
 ImageEncoder::~ImageEncoder() = default;
+
+void ImageEncoder::set_canvas_limits(int64_t max_pixels, int64_t max_edge) {
+    if (impl_) {
+        impl_->max_pixels = max_pixels;
+        impl_->max_edge = max_edge;
+    }
+}
 
 uint64_t ImageEncoder::weights_bytes() const { return impl_ ? impl_->host_bytes : 0; }
 
@@ -311,7 +356,11 @@ bool ImageEncoder::encode(const uint8_t* data, size_t bytes, const float* brk, c
                 img.rgb[i * 3 + c] = (uint8_t) (((t >> 8) + t) >> 8);
             }
     }
-    const ImagePlan p = plan_image(img.w, img.h, impl_->image);
+    const ImagePlan p = plan_image(img.w, img.h, impl_->image, impl_->max_pixels, impl_->max_edge);
+    if (p.cols < 1 || p.rows < 1) {
+        err = "an image below the configured canvas limits";
+        return false;
+    }
     std::vector<float> planar;
     preprocess(img, p, planar);
     std::vector<float> cells;

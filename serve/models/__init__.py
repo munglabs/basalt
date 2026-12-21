@@ -13,7 +13,7 @@ PROTOCOL_PRETOKENIZERS = {"qwen4": "qwen4"}         # a pre-tokenizer only one c
 
 def supports_image_canvas_limits(arch: str | None) -> bool:
     """Whether the architecture's image encoder supports canvas limits."""
-    return arch == "qwen4exp"
+    return arch in ("qwen4exp", "mistral5")
 
 
 def chat_protocol(kv: dict) -> str | None:

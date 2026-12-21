@@ -31,6 +31,10 @@ class ImageEdgeLimit(unittest.TestCase):
         with self.assertRaises(ModelError):    # the raw engine flag beside the server's own option is refused too
             configure_image_canvas({"arch": "qwen4exp", "vision": {"mode": "dynamic"},
                                     "args": ["--image-canvas-max-edge", "1024"]}, 1024, None, known)
+        cfg = {"arch": "mistral5", "vision": {"mode": "dynamic"}, "args": []}
+        configure_image_canvas(cfg, None, 1024, known)
+        self.assertEqual(cfg["args"], ["--image-canvas-max-edge", "1024"])
+        self.assertEqual(cfg["vision"]["image_canvas_max_edge"], 1024)
 
     def test_build_model_routes_edge_to_engine_and_sidecar(self):
         from serve import server

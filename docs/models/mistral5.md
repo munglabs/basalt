@@ -137,6 +137,9 @@ page-locked RAM; a picture borrows up to 0.85 GiB of the card from the expert co
 when the answer starts. `--vision cpu` and a GPU number (the sidecar) are refused; without `--vision` a request with an image
 gets a 400. A picture is read at its own aspect ratio, up to 1,540 pixels a side, one row of the model's width for each 28 x 28
 pixel cell, so a 448 x 336 picture is 192 rows plus 12 line breaks, and a 1,316 x 1,080 one about 1,900.
+`--max-image-edge N` (or `"max-image-edge": N` in the config's `server` block) caps each side of a larger picture,
+rounded down to whole 28-pixel cells; `1024` gives at most 36 cells (1,008 pixels) a side while preserving the aspect ratio.
+`--max-image-pixels N` caps the final canvas area the same way. The defaults leave the model's 1,540-pixel geometry unchanged.
 
 Checked on a short set of pictures (shapes and colours, printed text, a chart, a CPU graph, a diagram, a 56-pixel square): every
 answer names what the picture shows; two pictures in one turn keep their order; a picture in an earlier turn is answered from two

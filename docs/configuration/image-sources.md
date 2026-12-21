@@ -17,18 +17,19 @@ An earlier one that no longer reads (a file gone, a link expired, bytes the enco
 read]` in the prompt, with a warning in the log, so the conversation goes on. A source the policy below refuses is refused in any turn.
 
 `--max-image-pixels N` (or `"max-image-pixels": N` in the config's `server` block) caps the **final image canvas**
-for `qwen4exp` models with vision enabled, on both dynamic and sidecar encoders. Other architectures are rejected.
-N must be at least 65,536 (the model's 64-cell minimum); the effective budget is rounded down to whole 32×32-pixel
-cells. The model's normal resize approximately preserves aspect ratio; its existing minimum can still enlarge small
+for `qwen4exp` and `mistral5` models with vision enabled, on both dynamic and sidecar encoders. Other architectures are rejected.
+N must be at least 65,536 (the Qwen4 model's 64-cell minimum); the effective budget is rounded down to whole cells (32×32-pixel
+cells for `qwen4exp`, 28×28-pixel cells for `mistral5`). The model's normal resize approximately preserves aspect ratio; its existing minimum can still enlarge small
 images, but the option never increases the model's existing maximum. The default leaves the model's geometry unchanged.
 The independent 64 Mi-pixel source safety limit still applies before decoding. Video frames use their own budget.
 For native direct calls the corresponding engine or sidecar argument is `--image-canvas-max-pixels N`.
 
 `--max-image-edge N` (or `"max-image-edge": N` in the config's `server` block) caps **each side** of the final image
-canvas for `qwen4exp` models with vision enabled, on both dynamic and sidecar encoders; other architectures are
-rejected. N must be at least 256 (the model's 64-cell minimum as an 8×8 square); each side is rounded down to whole
-32×32-pixel cells and the resize approximately preserves aspect ratio; extreme aspect ratios and tight combined
-budgets can require more distortion to meet the minimum grid. With `--max-image-pixels` the two bounds
+canvas for `qwen4exp` and `mistral5` models with vision enabled, on both dynamic and sidecar encoders; other architectures are
+rejected. N must be at least 256; each side is rounded down to whole cells (32×32-pixel cells for `qwen4exp`, 28×28-pixel
+cells for `mistral5`; a 1024 edge cap is 1,008 pixels for `mistral5`) and the resize approximately preserves aspect ratio;
+extreme aspect ratios and tight combined budgets can require more distortion to meet the minimum grid. With
+`--max-image-pixels` the two bounds
 compose: the canvas stays inside both. The default leaves the model's
 geometry unchanged, and the independent 64 Mi-pixel source safety limit still applies before decoding. Video frames
 use their own budget. For native direct calls the corresponding engine or sidecar argument is

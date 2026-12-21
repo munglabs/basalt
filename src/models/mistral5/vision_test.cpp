@@ -58,5 +58,18 @@ int main() {
                     ok ? "ok" : "FAIL", t.w, t.h, W, H, p.block_rows(), sum, t.sum, abs, t.abs, s0, s1, s2);
         fail += !ok;
     }
+    // A 1024-pixel edge cap rounds to whole 28-pixel cells (36 cells, 1,008 pixels) and keeps the aspect ratio.
+    const struct { int w, h; int64_t pixels, edge; int cols, rows; } caps[] = {
+        {3000, 1000, 0, 1024, 36, 12},
+        {2000, 1000, 0, 1024, 36, 18},
+        {2000, 1000, 65536, 0, 12, 6},
+    };
+    for (const auto& t : caps) {
+        const ImagePlan p = plan_image(t.w, t.h, 1540, t.pixels, t.edge);
+        const bool ok = p.cols == t.cols && p.rows == t.rows;
+        std::printf("%s cap %dx%d (%lld px, %lld edge): %dx%d cells\n", ok ? "ok" : "FAIL", t.w, t.h,
+                    (long long) t.pixels, (long long) t.edge, p.cols, p.rows);
+        fail += !ok;
+    }
     return fail ? 1 : 0;
 }

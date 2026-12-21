@@ -173,8 +173,8 @@ struct CommonOptions {
     /// model file's `vision/mmproj` section in place; its weights stay in pinned host memory; each ENC command borrows
     /// expert-cache slots, encodes in them and refills them.
     bool vision_in_engine = false;
-    int64_t image_canvas_max_pixels = 0;   ///< Qwen4 image canvas cap; 0 retains the model default
-    int64_t image_canvas_max_edge = 0;     ///< Qwen4 image canvas cap on each side, in pixels; 0 retains the model default
+    int64_t image_canvas_max_pixels = 0;   ///< Qwen4 / Mistral 5 image canvas cap; 0 retains the model default
+    int64_t image_canvas_max_edge = 0;     ///< Qwen4 / Mistral 5 image canvas cap on each side, in pixels; 0 retains the model default
     /// --serve: how many conversation checkpoints to keep between requests (0 = every request reads its whole prompt
     /// again).  One is the GDN recurrence of the 36 layers, the QSA indexer tails and the PLE history (~118 MB of host
     /// RAM); the KV cache itself is positional and stays where it is.

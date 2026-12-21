@@ -407,6 +407,8 @@ bool load_request(const basalt::program::CommonOptions& o, const basalt::core::M
     lreq.diag_tier_vram = o.diag_tier_vram;
     lreq.gpus = o.gpus;
     lreq.max_context = o.max_context;
+    lreq.image_canvas_max_pixels = o.image_canvas_max_pixels;
+    lreq.image_canvas_max_edge = o.image_canvas_max_edge;
     lreq.sessions = std::max(o.batch, 1);
     lreq.vision = o.vision;
     lreq.expert_profile = o.expert_profile;

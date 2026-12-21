@@ -98,6 +98,8 @@ struct LoadRequest {
     int diag_tier_vram = -1;          ///< diagnostic: fixed VRAM-tier experts per layer (-1 = sized from free memory)
     GpuCards gpus;                    ///< the cards, main first, their mode and shares (multi_gpu.hpp)
     int64_t max_context = 0;          ///< --max-context, or the default every model shares
+    int64_t image_canvas_max_pixels = 0;   ///< --image-canvas-max-pixels: cap on the final image canvas, 0 retains the model default
+    int64_t image_canvas_max_edge = 0;     ///< --image-canvas-max-edge: cap on each side of the final image canvas, 0 retains the model default
     int sessions = 1;                 ///< sessions the model will be asked for (its slots)
     bool vision = false;              ///< --vision: requests may carry images (each slot keeps buffers for one)
     std::string expert_profile;       ///< the routing order of the experts (empty: the file's own order)
