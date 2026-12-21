@@ -200,5 +200,13 @@ Prompt read, tok/s (the same tool and flags, `-p 16384` and `-p 65536`):
 The second card raises decode; the prompt read is the same within the run-to-run spread, and the drafted conversation rows move
 about 5% between two runs.
 
+With a peer holding its block of routed experts, peer prompt rows also let the second card compute its share of a prompt chunk:
+the log reports `prompt rows: N of M second cards compute their own prompt expert rows` at start and
+`prompt path: N of M layers read their second-card experts on the card` on a read. On a three-card RTX 5060 Ti host (one request at
+a time, `--kv int8`, four slots, `--gpu 0,1,2 --gpu-mode peer`), an MXFP4 Mistral 5 Nano prompt read rose from 1,003 to 2,027 tok/s
+at about 8K tokens, from 1,929 to 2,739 tok/s at about 16K, and from 2,065 to 2,939 tok/s at about 32K, with the same reply and token
+choices on the 2,048- and 8,192-token parity prompts. A peer that lacks the prompt kernels or the room for its tile buffers falls back
+to staging its experts on the main card.
+
 The 5060 Ti alone (`--gpu 1`, same flags) decodes 65 / 67 / 65 tok/s without the drafter and 80 / 143 / 79 with it, and reads a
 16K prompt at 3,899 tok/s.

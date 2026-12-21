@@ -13,11 +13,13 @@
 #include "basalt/log.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
 #include "models/mistral5/experts.hpp"
+#include "models/mistral5/prompt_peer.hpp"
 #include "models/mistral5/session_internal.hpp"
 
 #include <cublas_v2.h>
 
 #include <algorithm>
+#include <stdexcept>
 
 namespace basalt::models::mistral5 {
 namespace bk = basalt::kernels;
@@ -51,6 +53,7 @@ PromptPath::PromptPath(Mistral5Model& m) : m_(m), w_(std::make_unique<Work>()) {
 
 PromptPath::~PromptPath() {
     free_all();
+    peer_prompt_.reset();
     for (cudaEvent_t e : {copied_[0], copied_[1], done_[0], done_[1], staged_})
         if (e) cudaEventDestroy(e);
     if (io_h_) cudaFreeHost(io_h_);
@@ -143,7 +146,14 @@ bool PromptPath::init(std::string& err) {
     }
     blas_ = h;
     cublasSetMathMode(h, CUBLAS_DEFAULT_MATH);
-    return open_bounce(err);
+    if (!open_bounce(err)) return false;
+    peer_prompt_ = std::make_unique<PromptPeer>();
+    std::string peer_err;
+    if (!peer_prompt_->open(m_, peer_err)) {
+        basalt::log::warn("basalt mistral5", "prompt rows on the second cards are off: %s", peer_err.c_str());
+        peer_prompt_.reset();
+    }
+    return true;
 }
 
 // Placement budget before sharing buffers (the staging apart).
@@ -229,6 +239,8 @@ void PromptPath::free_all() {
     eb_ = ExpertBufs{};
     pass_streams_.clear();
     pass_io_.clear();
+    peer_owner_.clear();
+    peer_layer_active_.clear();
     hold_ = false;
 }
 
@@ -255,6 +267,13 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         return false;
     }
     tier->settle();
+    peer_owner_.assign((size_t) NL, std::vector<uint8_t>((size_t) NE, 0));
+    peer_layer_active_.assign((size_t) NL, 0);
+    const auto peer_card = [&](int l) -> int {
+        if (!peer_prompt_) return -1;
+        const int c = tier->peer_card_index(l);
+        return c >= 0 && peer_prompt_->active(c) ? c : -1;
+    };
     const auto fallback = [&] {
         free_all();
         if (!restore_tier(st, err)) return false;
@@ -266,7 +285,13 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         int most = 0;
         for (int l = 0; l < NL; ++l) {
             int n = 0;
-            for (int e = 0; e < NE; ++e) n += tier->locate(l, e).dev == nullptr;
+            const int pc = peer_card(l);
+            for (int e = 0; e < NE; ++e) {
+                const core::ExpertTier::Source s = tier->locate(l, e);
+                if (s.dev != nullptr) continue;
+                if (pc >= 0 && s.peer != nullptr) continue;   // the second card computes it
+                ++n;
+            }
             most = std::max(most, n);
         }
         return most;
@@ -387,8 +412,10 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     int reused = 0, ready = 0;
     ram_.assign((size_t) NL, {});
     std::vector<const void*> up((size_t) NL * NE), dn((size_t) NL * NE);
+    int peer_experts = 0;
     for (int l = 0; l < NL; ++l) {
         int k = 0, nb = 0, tail = stage_n_;
+        const int pc = peer_card(l);
         const int occupied = l < 2 ? 0 : (int) ram_[(size_t) l - 2].size();
         for (int e = 0; e < NE; ++e) {
             const core::ExpertTier::Source src = tier->locate(l, e);
@@ -396,6 +423,12 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
             if (!dev) {
                 dev = tier->lent_copy(l, e, untouched);
                 if (dev) ++reused;
+            }
+            if (!dev && pc >= 0 && src.peer) {
+                peer_owner_[(size_t) l][(size_t) e] = 1;
+                peer_layer_active_[(size_t) l] = 1;
+                ++peer_experts;
+                continue;
             }
             if (!dev) {
                 Staged x{0, tier->host_blob(l, e), m_.pack().experts[(size_t) l].blob_bytes};
@@ -452,6 +485,16 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         free_all();
         err = "cannot write the prompt's expert tables";
         return false;
+    }
+    if (peer_prompt_ && peer_experts > 0) {
+        if (!peer_prompt_->sync_tables(*tier, peer_owner_, err)) {
+            free_all();
+            return false;
+        }
+        const int layers = (int) std::count(peer_layer_active_.begin(), peer_layer_active_.end(), 1);
+        basalt::log::info("basalt mistral5",
+                          "prompt path: %d of %d layers read their second-card experts on the card (%d experts)",
+                          layers, NL, peer_experts);
     }
     began_ = true;
     return true;
@@ -696,7 +739,7 @@ size_t ExpertBufs::hidden_bytes(const Geometry& g, int rows) {
 
 void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long long* up_blobs,
                      const unsigned long long* dn_blobs, const void* xq_lat, int64_t lat_rows, const int32_t* ids, int rows,
-                     int64_t max_pairs, float* out, cudaStream_t st) {
+                     int64_t max_pairs, float* out, cudaStream_t st, bool compact) {
     const int NE = g.n_expert, LT = g.n_latent, F = g.n_ff_exp;
     bk::moe_sort(ids, rows, g.n_used, NE, b.sort_scr, b.bounds, b.tok, b.dst, b.exp, st);
     mx::plan_blocks_w4(b.bounds, NE, b.blk, st);
@@ -724,20 +767,34 @@ void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long
     dn.act = b.xq_h;
     dn.act_rows = max_pairs;
     dn.ids = nullptr;
-    dn.dst_ids = b.dst;
+    dn.dst_ids = compact ? nullptr : b.dst;
     dn.dst = out;
     dn.ld_dst = LT;
     mx::run(dn, st);
 }
 
-void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st) {
+void PromptPath::experts(int l, const float* lat, int32_t* ids, int rows, float* out, cudaStream_t st) {
     const Geometry& g = m_.geo();
     const int NE = g.n_expert, LT = g.n_latent;
+    const bool peer_layer = peer_prompt_ && l < (int) peer_layer_active_.size() && peer_layer_active_[(size_t) l];
+    int32_t* main_ids = ids;
+    if (peer_layer) {
+        std::string perr;
+        if (!peer_prompt_->copy_inputs(lat, ids, rows, st, perr) ||
+            !peer_prompt_->upload_main_ids(ids, rows, peer_owner_[(size_t) l].data(), st, perr))
+            throw std::runtime_error(perr);
+    }
     mx::quantize_tokens(lat, rows, LT, LT, route_act_, st);
     if (staging_) cudaStreamWaitEvent(st, copied_[l & 1], 0);
     expert_products(g, eb_, reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE),
-                    reinterpret_cast<const unsigned long long*>(dn_ptrs_ + (size_t) l * NE), route_act_, rows, ids, rows,
+                    reinterpret_cast<const unsigned long long*>(dn_ptrs_ + (size_t) l * NE), route_act_, rows, main_ids, rows,
                     (int64_t) rows * g.n_used, out, st);
+    if (peer_layer) {
+        std::string perr;
+        const int card = m_.tier()->peer_card_index(l);
+        if (!peer_prompt_->run_layer(l, card, rows, peer_owner_[(size_t) l].data(), out, st, perr))
+            throw std::runtime_error(perr);
+    }
     if (staging_ && !hold_) {
         cudaEventRecord(done_[l & 1], st);   // only the last chunk releases the layer's staging
         // Let the first sort and products launch before another transfer can block their first use.
