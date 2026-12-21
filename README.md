@@ -19,6 +19,30 @@ Questions, help or just hanging out: join the [Discord](https://discord.gg/HMakY
 
 Installing a release for the first time? Follow the [step-by-step installation guide](docs/install.md).
 
+## Munglabs fork
+
+This repository is the **Munglabs fork** of upstream [jesdga95/basalt](https://github.com/jesdga95/basalt). The fork's integration branch is [`main_munglabs`](https://github.com/munglabs/basalt/tree/main_munglabs); it merges upstream (last merged at `c2a654664`) and keeps every upstream model and API while carrying the changes Munglabs needs for its own multi-GPU inference deployments. The patch is mostly about reliable image inference and expert loading on Munglabs hardware, not a replacement inference stack.
+
+### What the fork adds on top of upstream
+
+| Area | `main_munglabs` (fork) | Upstream at the fork's merge base |
+|---|---|---|
+| Qwen4 image canvas limits | Opt-in per-model `--image-canvas-max-edge N` / `--image-canvas-max-pixels N` flags and server `max-image-edge` / `max-image-pixels` keys, routed through both the dynamic engine encoder and the sidecar with rejection outside Qwen4. | Has model-specific image preprocessing geometry, but not these two per-model controls and their routing/rejection tests. |
+| Qwen4 image prefill across peer GPUs | Automatic peer image prefill with per-stage M-RoPE position tables, guarded cache loans/cleanup, split fallback when the image path is not safe, and extra M-RoPE validation (uniform pad tokens, table bounds). | Has upstream image prefill and its own M-RoPE handling, but not the fork's guarded peer image path. |
+| Expert-source safety and diagnostics | Variable-sized expert swaps, transactional batch exchange staging, fail-closed DMA/peer-eviction teardown, file-backed expert fallback/eviction handling, and expert-file trace/accounting diagnostics. | Upstream baseline without the fork's trace/accounting and fail-stop changes. |
+| Tests and docs | Fork regression tests for the paths above and notes in [image sources](docs/configuration/image-sources.md) and [serving architecture](docs/architecture/serving.md). | Upstream test suite and docs. |
+
+The fork keeps all upstream model adapters and serving protocols. The changes above are the Munglabs inference additions that must be preserved when merging upstream into `main_munglabs`.
+
+### Current feature branch: Mistral 5 peer prompt rows
+
+[`feature/mistral5-peer-prompt-rows`](https://github.com/munglabs/basalt/tree/feature/mistral5-peer-prompt-rows) (PR [#2](https://github.com/munglabs/basalt/pull/2), targeting `main_munglabs`) adds:
+
+- **Peer prompt rows for Mistral 5 Nano.** With `--gpu-mode peer`, each second card now computes its resident experts' share of a prompt chunk on the card using the existing MXFP8 prompt products (tiles up to 2,048 rows), while the main card runs the rest of the prompt path. If a peer lacks the prompt kernels, room for its tile buffers, or host staging, it falls back to the existing main-card staging path. On nodegpu's three RTX 5060 Ti cards (`--gpu 0,1,2 --gpu-mode peer`, `--kv int8`, four slots, one request at a time), Mistral 5 Nano prompt reads rose from **1,003 → 2,027 tok/s** at ~8K, **1,929 → 2,739 tok/s** at ~16K, and **2,065 → 2,939 tok/s** at ~32K, with the same reply text and generated token choices on the 2,048- and 8,192-token parity prompts. Long-context needle reads passed at 100K and 150K (~2,549–2,588 tok/s). See [Mistral 5 docs](docs/models/mistral5.md#two-cards) for details.
+- **Mistral 5 image canvas caps.** Mistral 5 now honors the same `--max-image-edge` / `--max-image-pixels` controls (engine flags `--image-canvas-max-edge` / `--image-canvas-max-pixels`, server keys `max-image-edge` / `max-image-pixels`) as Qwen4. The default 1,540-pixel geometry is unchanged; an edge limit is rounded down to whole 28-pixel cells and preserves aspect ratio. A `max-image-edge: 1024` deployment cap gives at most 36 cells (1,008 px) a side; the production config uses it, and a 2048×1024 test image dropped from 1,597 to 695 prompt tokens with the same answer.
+
+See [image sources](docs/configuration/image-sources.md) and [Mistral 5](docs/models/mistral5.md) for the exact semantics and validation notes.
+
 ## Requirements
 
 - Linux x86-64 with AVX2, or Windows 10 1903+ x64, with an NVIDIA Blackwell GPU (compute capability 12.0) ([platforms](docs/platforms.md)).
