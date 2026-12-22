@@ -28,6 +28,7 @@ namespace basalt::models::mistral5 {
 
 class Session;
 struct Work;
+class PromptPeer;
 
 /// A prompt can borrow the tail of the expert arena. Only the allocations outside it need freeing.
 struct PromptBuffers {
@@ -40,7 +41,7 @@ struct PromptBuffers {
 /// The device buffers of a run of routed-expert products over up to max_pairs (row, slot) pairs.
 struct ExpertBufs {
     void* sort_scr = nullptr;
-    int32_t *bounds = nullptr, *tok = nullptr, *dst = nullptr, *exp = nullptr, *blk = nullptr;   // [n_expert + 1], [max_pairs] x 3, [n_expert + 1]
+    int32_t *bounds = nullptr, *tok = nullptr, *dst = nullptr, *blk = nullptr;   // [n_expert + 1], [max_pairs] x 2, [n_expert + 1]
     void* xq_h = nullptr;   // MXFP8 planes of H [max_pairs][n_ff_exp]
     /// The MXFP8 hidden planes shared with the dense MLP and the mixer's projection.
     static size_t hidden_bytes(const Geometry& g, int rows);
@@ -53,7 +54,7 @@ struct ExpertBufs {
 /// [n_latent]. The buffers hold max_pairs pairs (rows * n_used at least) and size the products' grids.
 void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long long* up_blobs,
                      const unsigned long long* dn_blobs, const void* xq_lat, int64_t lat_rows, const int32_t* ids, int rows,
-                     int64_t max_pairs, float* out, cudaStream_t st);
+                     int64_t max_pairs, float* out, cudaStream_t st, bool compact = false, bool colmajor_down = false);
 
 class PromptPath {
 public:
@@ -118,7 +119,10 @@ public:
                const uint16_t* lat_down, float* rlog, int32_t* ids, float* rw, float* lat, cudaStream_t st);
     /// Round the latent rows `lat` [rows][n_latent] to MXFP8 input planes and run MoE layer `l` for choices `ids` [rows][k] into
     /// `out` [rows * k][n_latent] (row r * k + slot); then the layer's staging is free for the layer two after it.
-    void experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st);
+    void experts(int l, const float* lat, int32_t* ids, int rows, float* out, cudaStream_t st);
+    /// Pack paired-head SDSA indexer key and query panels into dead w_->go scratch (zero extra VRAM).
+    bool prepare_idx_panels(const SdsaCache& c, int64_t pos_end, const float* qf, int rows, int heads,
+                            uint32_t*& k_panels, float*& q_panels, cudaStream_t st);
 
 private:
     void mx8_planes(const Mx8& m, const void* planes, int rows, float* y, cudaStream_t st);
@@ -175,6 +179,10 @@ private:
     bool open_bounce(std::string& err);
     uint8_t* bounce_slot(int b, int j) const { return bounce_.host + ((size_t) b * bounce_.n + j) * m_.stage_slot(); }
     std::vector<std::vector<Staged>> ram_;           // [moe layer] the experts copied in, by staging slot
+    // Prompt rows on the second cards: each peer's share of a layer's experts, and the layers that use it.
+    std::vector<std::vector<uint8_t>> peer_owner_;   // [moe layer][expert]: 1 = peer_for(layer) computes it
+    std::vector<char> peer_layer_active_;            // [moe layer]: at least one expert is on its peer
+    std::unique_ptr<PromptPeer> peer_prompt_;
     // the pass: each chunk's streams [rows_][kStreams][E] and rows [2][rows_] (chunk 0's are the work's own)
     static constexpr int kMaxPass = 64;
     static constexpr int kPassChunks = 3;   // the chunks of a pass at most: a stop waits for the pass in hand

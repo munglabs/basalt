@@ -159,9 +159,9 @@ no-capture.help = "run the layers directly instead of replaying graphs"
 no-capture.doc = {binary = "CLI", text = "Run layers directly, not as graphs. Needs `--no-pool`."}
 vision.help = "--serve takes images and videos, encoded in this process (it reads the model\nfile's vision/mmproj in place): ENC and ENCV requests borrow expert-cache slots\nfor the encoder and give them back refilled"
 image-canvas-max-pixels.flag = {value = "N", type = "i64"}
-image-canvas-max-pixels.help = "Qwen4 image canvas pixel cap (minimum 65536); video unchanged"
+image-canvas-max-pixels.help = "Qwen4 and Mistral 5 image canvas pixel cap (minimum 65536); video unchanged"
 image-canvas-max-edge.flag = {value = "N", type = "i64"}
-image-canvas-max-edge.help = "Qwen4 image canvas side cap (minimum 256); video unchanged"
+image-canvas-max-edge.help = "Qwen4 and Mistral 5 image canvas side cap (minimum 256); video unchanged"
 vision-external.help = "--serve takes images whose embeddings come from basalt-vision --model FILE\n(GENI requests)"
 vision-external.doc = {binary = "serve", default = "off", text = "The server takes images whose embeddings come from `basalt-vision --model FILE` (the server's `vision` with a GPU number starts it)."}
 no-prompt-skip.flag = {models = ["deepseek41"]}
@@ -392,7 +392,7 @@ peer-adapt-swaps.doc = {type = "integer", default = "`adapt-swaps`", text = "Qwe
 pool-workers.flag = {value = "N", type = "int", default = 0, label = "pool"}
 pool-workers.help = "CPU expert pool worker count.  Auto when not set: every physical core\nexcept the one the host loop spins on (on a hybrid CPU, with --pool-affinity\nauto: P-cores minus 1 plus the E-cores; p-cores: P-cores minus 1),\nlowered so the workers and the host thread fit a cgroup CPU quota\n(container CPU limit).  On a hybrid CPU with neither pool flag set,\nmost models' first decode windows measure that count against the one\nwith half the E-cores and keep the faster of the two (within 2%: the smaller); a count\nbetween them is not measured."
 pool-affinity.flag = {value = "MODE", type = "choice", choices = ["auto", "p-cores", "all"], default = "auto", error = "unknown --pool-affinity value '{value}' (expected auto, p-cores, or all)", area = "basalt generate"}
-pool-affinity.help = "Which cores size the worker pool (workers are not pinned): all (one\nworker per physical core), auto (hybrid CPUs: the P-cores minus the\nhost's, plus the E-cores) or p-cores (the P-cores minus the host's).\nAuto when not set."
+pool-affinity.help = "Cores counted for automatic pool sizing: all (physical cores),\nauto (default, P-cores and E-cores) or p-cores (P-cores only).\nEach count excludes one core for the host. On non-hybrid CPUs\nall modes count the same cores. If these span multiple L3 caches,\nthe pool may limit each worker to cores sharing one cache even\nwith an explicit --pool-workers count."
 mmap-experts.flag = {models = ["qwen4exp"]}
 mmap-experts.help = "opt OUT of the default resident RAM copy, back to a file mapping.\nThe A/B arm: the mmap's rate depends on the OS page cache holding\nthe experts, so cold and warm runs differ."
 mmap-experts.doc = {type = "switch", default = "off", text = "Qwen3.8-Flash-Next and Qwen4-35B-A3B. Use a file mapping instead of the RAM copy. The first rounds after a restart run slower while pages fault in, so drop them from benchmarks."}
@@ -492,11 +492,11 @@ vision-exe.flag = {value = "PATH", scope = "entry"}
 vision-exe.help = "custom path to the basalt-vision executable for a sidecar --vision (cpu or a GPU number); default: basalt-vision beside the engine binary"
 vision-exe.doc = {type = "path", default = "none", text = "The sidecar encoder executable of a GPU-number or `cpu` `vision`. Default: `basalt-vision` (with the engine's suffix, `.exe` on Windows) beside the engine binary."}
 max-image-pixels.flag = {value = "N", type = "max-image-pixels"}
-max-image-pixels.help = "cap the Qwen4 image canvas in pixels (at least 65536); omitted leaves the model default"
-max-image-pixels.doc = {type = "integer >= 65536", default = "model default", text = "Cap the Qwen4 image canvas in pixels."}
+max-image-pixels.help = "cap the Qwen4 or Mistral 5 image canvas in pixels (at least 65536); omitted leaves the model default"
+max-image-pixels.doc = {type = "integer >= 65536", default = "model default", text = "Cap the Qwen4 or Mistral 5 image canvas in pixels."}
 max-image-edge.flag = {value = "N", type = "max-image-edge"}
-max-image-edge.help = "cap each Qwen4 image canvas edge (at least 256); omitted leaves the model default"
-max-image-edge.doc = {type = "integer >= 256", default = "model default", text = "Cap each Qwen4 image canvas edge."}
+max-image-edge.help = "cap each Qwen4 or Mistral 5 image canvas edge (at least 256); omitted leaves the model default"
+max-image-edge.doc = {type = "integer >= 256", default = "model default", text = "Cap each Qwen4 or Mistral 5 image canvas edge."}
 media-cache.flag = {action = "switch", scope = "entry"}
 media-cache.help = "reuse in-memory image embeddings with --vision dynamic when the engine supports it"
 media-cache.doc = {type = "switch", default = "off", text = "With `vision` `dynamic`: an image seen before is sent to the engine as the embeddings it still holds, not encoded again, when the engine supports it."}

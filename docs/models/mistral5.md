@@ -62,7 +62,8 @@ The `mistral5` architecture (code in `src/models/mistral5`):
 - **Prompt:** a read longer than 320 rows with off-card experts or 32 rows with all experts on the card runs in chunks
   of up to 16,384 rows. Up to three chunks share a pass (fewer when the card has no room for the extra chunks' residual
   streams, about 0.56 GiB each, or when a full chunk cannot fit and smaller chunks share it). Each layer stages its experts
-  once for the pass while each chunk keeps its own residual streams and positions.
+  once for the pass while each chunk keeps its own residual streams and positions. If even one chunk cannot fit,
+  the engine halves its width and tries to fit the extra streams again at that width.
   A final tail of up to 320 rows with off-card experts or 32 rows with all experts on the card stays on the decode windows.
   The MXFP8 projections are W8A8 products on the FP8 block-scaled tensor cores (activations rounded to E4M3 per 32 values); the experts are grouped by expert on the
   int8 tensor cores against their MXFP4 bytes in place; the DeltaProduct state is kept as the rows go. Shorter reads run
@@ -137,6 +138,9 @@ page-locked RAM; a picture borrows up to 0.85 GiB of the card from the expert co
 when the answer starts. `--vision cpu` and a GPU number (the sidecar) are refused; without `--vision` a request with an image
 gets a 400. A picture is read at its own aspect ratio, up to 1,540 pixels a side, one row of the model's width for each 28 x 28
 pixel cell, so a 448 x 336 picture is 192 rows plus 12 line breaks, and a 1,316 x 1,080 one about 1,900.
+`--max-image-edge N` (or `"max-image-edge": N` in the config's `server` block) caps each side of a larger picture,
+rounded down to whole 28-pixel cells; `1024` gives at most 36 cells (1,008 pixels) a side while preserving the aspect ratio.
+`--max-image-pixels N` caps the final canvas area the same way. The defaults leave the model's 1,540-pixel geometry unchanged.
 
 Checked on a short set of pictures (shapes and colours, printed text, a chart, a CPU graph, a diagram, a 56-pixel square): every
 answer names what the picture shows; two pictures in one turn keep their order; a picture in an earlier turn is answered from two
@@ -199,6 +203,14 @@ Prompt read, tok/s (the same tool and flags, `-p 16384` and `-p 65536`):
 
 The second card raises decode; the prompt read is the same within the run-to-run spread, and the drafted conversation rows move
 about 5% between two runs.
+
+With a peer holding its block of routed experts, peer prompt rows also let the second card compute its share of a prompt chunk:
+the log reports `prompt rows: N of M second cards compute their own prompt expert rows` at start and
+`prompt path: N of M layers read their second-card experts on the card` on a read. On a three-card RTX 5060 Ti host (one request at
+a time, `--kv int8`, four slots, `--gpu 0,1,2 --gpu-mode peer`), an MXFP4 Mistral 5 Nano prompt read rose from 1,003 to 2,027 tok/s
+at about 8K tokens, from 1,929 to 2,739 tok/s at about 16K, and from 2,065 to 2,939 tok/s at about 32K, with the same reply and token
+choices on the 2,048- and 8,192-token parity prompts. A peer that lacks the prompt kernels or the room for its tile buffers falls back
+to staging its experts on the main card.
 
 The 5060 Ti alone (`--gpu 1`, same flags) decodes 65 / 67 / 65 tok/s without the drafter and 80 / 143 / 79 with it, and reads a
 16K prompt at 3,899 tok/s.

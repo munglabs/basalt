@@ -28,6 +28,11 @@ class ImagePixelLimit(unittest.TestCase):
             with self.assertRaises(ModelError):
                 configure_image_canvas(cfg, 65536, None, flags)
 
+        cfg = {"arch": "mistral5", "vision": {"mode": "dynamic"}, "args": []}
+        configure_image_canvas(cfg, 65536, None, known)
+        self.assertEqual(cfg["args"], ["--image-canvas-max-pixels", "65536"])
+        self.assertEqual(cfg["vision"]["image_canvas_max_pixels"], 65536)
+
     def test_build_model_routes_native_cap_to_engine_and_sidecar(self):
         from serve import server
         known = {"--image-canvas-max-pixels"}

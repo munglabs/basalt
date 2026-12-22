@@ -30,8 +30,10 @@ struct ImagePlan {
     int block_rows() const { return rows * (cols + 1); }   ///< its prompt block: a row a cell, a break a cell row
 };
 
-/// The release's plan of a w x h picture for an encoder of `image_size` pixels a side at most (28-pixel cells).
-ImagePlan plan_image(int w, int h, int image_size);
+/// The release's plan of a w x h picture for an encoder of `image_size` pixels a side at most (28-pixel cells). Optional
+/// `max_pixels` and `max_edge` cap the final canvas, rounding the edge down to whole cells and keeping the aspect ratio
+/// like the release's resize; 0 leaves that bound as the model gives it.
+ImagePlan plan_image(int w, int h, int image_size, int64_t max_pixels = 0, int64_t max_edge = 0);
 /// The picture as planar float [3][h][w] at the plan's size: cv2-style bicubic (a = -0.75, replicated border) of the
 /// 0-255 values, then (v / 255 - mean) / std with the CLIP statistics.
 void preprocess(const vision::Image& src, const ImagePlan& p, std::vector<float>& planar);
@@ -47,6 +49,8 @@ public:
 
     /// Stages the pack's v.* tensors (read from `fd`).
     bool stage(const Pack& pack, int fd, std::string& err);
+    /// Caps the final image canvas: `max_pixels` and `max_edge` as `plan_image` reads them; 0 leaves that bound.
+    void set_canvas_limits(int64_t max_pixels, int64_t max_edge);
     bool staged() const { return impl_ != nullptr; }
     uint64_t weights_bytes() const;
     /// The page-locked bytes `stage` takes for this geometry.

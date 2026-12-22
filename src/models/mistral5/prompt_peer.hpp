@@ -1,0 +1,88 @@
+// src/models/mistral5/prompt_peer.hpp - the routed experts' prompt rows on the second cards (--gpu-mode peer).
+//
+// A peer holds a block of layers' experts; for a prompt chunk it computes the pairs whose expert it holds, with the same
+// W4A8 MXFP8 products as the main card, and returns its pair rows. The main card still routes, combines and runs all dense
+// blocks and state; it computes the pairs whose expert it holds (or stages RAM/file experts as before).
+#pragma once
+
+#include "models/mistral5/pack.hpp"
+
+#include <cuda_runtime.h>
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace basalt::core {
+class ExpertTier;
+}
+
+namespace basalt::models::mistral5 {
+
+class Mistral5Model;
+
+/// Split one layer's choices [rows][k]: pairs whose expert is owned by the peer go to `peer_ids`, the others to
+/// `main_ids`; a pair that belongs to neither side is written as -1. Missing (`nullptr`) arrays are skipped.
+void split_prompt_ids(const int32_t* ids, const uint8_t* owner, int rows, int k, int32_t* main_ids,
+                      int32_t* peer_ids);
+
+/// Runs the peer cards' shares of prompt layers. One instance per model: buffers are opened once, after the expert tier
+/// is placed. A peer that cannot run this build's prompt kernels (or lacks room) stays inactive and the prompt path keeps
+/// staging its experts on the main card.
+class PromptPeer {
+public:
+    static constexpr int kMaxTileRows = 2048;   // pairs of rows a peer computes at a time
+    static constexpr int kMinTileRows = 512;
+    static constexpr int kMaxPromptRows = 16384;   // PromptPath::kMaxChunk; asserted in prompt_peer.cpp
+
+    PromptPeer();
+    ~PromptPeer();
+    PromptPeer(const PromptPeer&) = delete;
+    PromptPeer& operator=(const PromptPeer&) = delete;
+
+    /// Opens each peer card with the W4A8 prompt kernels and, where room allows, tile buffers. Returns true also when
+    /// no peer can take prompt rows (the reason is logged); false only on a host allocation failure.
+    bool open(const Mistral5Model& m, std::string& err);
+    bool any() const;
+    bool active(int card) const;
+    int tile_rows(int card) const;
+    uint64_t device_bytes() const;
+    void close();
+
+    /// Synchronizes `st`, copies the layer's latent rows [rows][n_latent] and choices [rows][k] to the host, and writes
+    /// the main card's share of built_ids to `ids_dev` on `st`.
+    bool copy_inputs(const float* lat, int32_t* ids_dev, int rows, cudaStream_t st, std::string& err);
+    bool upload_main_ids(int32_t* ids_dev, int rows, const uint8_t* owner, cudaStream_t st, std::string& err);
+
+    /// Uploads each active peer's expert blob tables for `owner` [layer][expert] (1 = that peer computes the expert).
+    bool sync_tables(core::ExpertTier& tier, const std::vector<std::vector<uint8_t>>& owner, std::string& err);
+
+    /// Runs `layer`'s peer share over the rows copied by copy_inputs(), scattering the resulting pair rows into `out`
+    /// on the main card. The scatter runs on a stream of its own; `main_st` waits for it before returning.
+    bool run_layer(int layer, int card, int rows, const uint8_t* owner, float* out, cudaStream_t main_st,
+                   std::string& err);
+
+private:
+    struct Peer;
+
+    int main_device_ = -1;
+    int main_layers_ = 0;
+    int n_layers_ = 0;
+    Geometry g_{};
+    std::vector<std::unique_ptr<Peer>> peers_;
+    cudaStream_t scatter_ = nullptr;
+    cudaEvent_t scat_ev_[2] = {};
+    bool scat_live_[2] = {false, false};
+    float* out_h_[2] = {};
+    int32_t* dst_h_[2] = {};
+    float* out_map_[2] = {};
+    int32_t* dst_map_[2] = {};
+    float* lat_h_ = nullptr;
+    int32_t* ids_h_ = nullptr;
+    int32_t* ids_main_h_ = nullptr;
+    int32_t* ids_tile_h_ = nullptr;
+    int max_tile_ = 0;
+};
+
+}  // namespace basalt::models::mistral5

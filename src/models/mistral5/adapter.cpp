@@ -24,6 +24,7 @@ void pretok_mistral5(const char* text, size_t size, std::vector<size_t>& ends) {
 class Adapter final : public model::ModelAdapter {
 public:
     const char* arch() const override { return kArch; }
+    bool supports_image_canvas_limits() const override { return true; }
     std::string validate(const GgufFile& g) const override { return validate_meta(g); }
     model::ModelDesc describe(const GgufFile& g) const override { return describe_meta(g); }
     std::unique_ptr<model::LoadedModel> make_model() const override { return std::make_unique<Mistral5Model>(); }
