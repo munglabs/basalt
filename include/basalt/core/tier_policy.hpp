@@ -65,6 +65,12 @@ struct Homes {
     int file = 0;   ///< read from the pack
 };
 
+/// Every home must be writable at attach: later copies and swaps carry the permuted bytes unchanged.
+inline bool sparse_down_homes(Homes h, int experts, bool peers) {
+    if (h.file || h.ram <= 0 || h.ram + h.main + h.peer != experts) return false;
+    return peers ? h.peer > 0 : h.peer == 0 && h.main == 0;
+}
+
 /// `main_slots`: what the main card can hold through a prompt at the full context; `peer_slots`: the room on the second
 /// card (0 without one); `ram_slots`: the room in RAM above the floor right now; `ram_cap`: the places per layer the
 /// machine has for the tier whatever else is running (its total RAM less the engine's own buffers and the floor, not

@@ -67,6 +67,7 @@ private:
     struct Peer;
 
     int main_device_ = -1;
+    bool colmajor_down_ = false;
     int main_layers_ = 0;
     int n_layers_ = 0;
     Geometry g_{};

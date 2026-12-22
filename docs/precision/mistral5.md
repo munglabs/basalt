@@ -22,7 +22,9 @@ Nothing is rounded twice: every MXFP8 tensor comes from the BF16 checkpoint in o
 
 - **Decode:** the MXFP8 projections and the routed experts on the card read 8-bit activations (q8_1: int8 codes with one
   scale per 32 values), quantized from the FP32 rows once a product. CPU experts use 8-bit inputs for the up projection.
-  With all experts backed by RAM on one card and AVX2 + FMA or AVX-512 available, the column-major sparse `W_down` kernel
+  With AVX2 + FMA or AVX-512 and uniform eligible experts, the tier converts `W_down` once before seeding copies.
+  This covers all-RAM homes and peer placements with RAM and no file homes. Device homes stage only the down slice
+  through host memory at load; promotions, peer exchanges and prompt staging keep the same layout. The sparse kernel
   reads the FP32 squared-ReLU hidden rows directly and skips zero columns. The dense CPU path rounds those rows to Q8_0.
   A greedy reply can depend on expert placement because the CPU and GPU products round differently.
 - **Prompt:** the MXFP8 projections are W8A8 products on the FP8 block-scaled tensor cores (activations rounded to E4M3 per 32

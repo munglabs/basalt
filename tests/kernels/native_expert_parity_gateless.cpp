@@ -3,6 +3,7 @@
 // rows, the CPU tier (native_fmt_gateless) and the GPU's grouped kernel (native_expert_gateless). Each differs from the
 // reference by its activation rounding only; each token's rows are the same bits alone and beside the others.
 #include "native_expert_parity.hpp"
+#include "basalt/core/device_down.hpp"
 #include "basalt/kernels/cpu/mxfp4_avx512.hpp"
 
 #include <numeric>
@@ -448,7 +449,18 @@ struct SpExperts {
             }
             for (int k = b; k < nb; k += nbase) {
                 cudaMemcpy((void*) rm[k], blob.data(), f.bytes, cudaMemcpyHostToDevice);
-                cudaMemcpy((void*) cm[k], blob_c.data(), f.bytes, cudaMemcpyHostToDevice);
+                if (k == 0) {
+                    std::vector<uint8_t> stage, actual(f.bytes);
+                    auto* dst = (uint8_t*) cm[k];
+                    if (cudaMemcpy(dst, blob.data(), f.bytes, cudaMemcpyHostToDevice) != cudaSuccess ||
+                        basalt::core::permute_device_down(dst + f.down_off, GH, GF, stage) != cudaSuccess ||
+                        cudaMemcpy(actual.data(), dst, f.bytes, cudaMemcpyDeviceToHost) != cudaSuccess || actual != blob_c) {
+                        std::printf("down colmajor: device home differs from reference blob\n");
+                        return;
+                    }
+                } else {
+                    cudaMemcpy((void*) cm[k], blob_c.data(), f.bytes, cudaMemcpyHostToDevice);
+                }
             }
         }
         ok = true;
