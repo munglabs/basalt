@@ -32,7 +32,7 @@ uint64_t align_up(uint64_t n) { return (n + kAlign - 1) / kAlign * kAlign; }
 
 struct TileLayout {
     int rows = 0;
-    uint64_t lat = 0, ids = 0, act = 0, sort = 0, bounds = 0, blk = 0, tok = 0, dst = 0, exp = 0, xq = 0, out = 0;
+    uint64_t lat = 0, ids = 0, act = 0, sort = 0, bounds = 0, blk = 0, tok = 0, dst = 0, xq = 0, out = 0;
     uint64_t up_tab = 0, dn_tab = 0, total = 0;
 };
 
@@ -56,7 +56,6 @@ TileLayout tile_layout(const Geometry& g, int rows, int layers) {
     l.blk = take((uint64_t) (NE + 1) * sizeof(int32_t));
     l.tok = take((uint64_t) pairs * sizeof(int32_t));
     l.dst = take((uint64_t) pairs * sizeof(int32_t));
-    l.exp = take((uint64_t) pairs * sizeof(int32_t));
     l.xq = take(mx::act_bytes(pairs, F));
     l.out = take((uint64_t) pairs * LT * sizeof(float));
     l.up_tab = take((uint64_t) layers * NE * sizeof(unsigned long long));
@@ -209,7 +208,6 @@ bool PromptPeer::open(const Mistral5Model& m, std::string& err) {
             p->bufs.blk = reinterpret_cast<int32_t*>(base + lay.blk);
             p->bufs.tok = reinterpret_cast<int32_t*>(base + lay.tok);
             p->bufs.dst = reinterpret_cast<int32_t*>(base + lay.dst);
-            p->bufs.exp = reinterpret_cast<int32_t*>(base + lay.exp);
             p->bufs.sort_scr = base + lay.sort;
             p->xq = base + lay.xq;
             p->bufs.xq_h = p->xq;
