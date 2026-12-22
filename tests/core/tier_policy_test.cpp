@@ -19,6 +19,14 @@ static int g_fail = 0;
     } while (0)
 
 int main() {
+    CHECK(sparse_down_homes({0, 0, 8, 0}, 8, false));
+    CHECK(sparse_down_homes({0, 5, 3, 0}, 8, true));
+    CHECK(sparse_down_homes({2, 3, 3, 0}, 8, true));
+    CHECK(!sparse_down_homes({0, 5, 3, 0}, 8, false));
+    CHECK(!sparse_down_homes({0, 5, 2, 1}, 8, true));
+    CHECK(!sparse_down_homes({0, 5, 2, 0}, 8, true));
+    CHECK(!sparse_down_homes({2, 0, 6, 0}, 8, false));
+    CHECK(!sparse_down_homes({0, 8, 0, 0}, 8, true));
     // admission window: only a repeat inside the window counts, the first miss never does
     CHECK(!repeat_miss(0, 100, kPromoteWindow));
     CHECK(repeat_miss(10 + 1, 10 + kPromoteWindow, kPromoteWindow));

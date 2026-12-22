@@ -146,8 +146,8 @@ struct ExpertTierSpec {
     /// table of the experts the GPUs hold that the model's decode windows route with (ExpertTier::publish_held).
     int route_tail_skip = 0;
     float route_prior = 0.0f;
-    /// Permute gateless MXFP4 down matrices column-major once in RAM before seeding card copies so CPU sparse down,
-    /// GPU sparse down, and prefill W4A8 share one layout when every expert fits in RAM on an AVX2 + FMA or AVX-512 host.
+    /// Permute gateless MXFP4 down matrices at their homes before seeding copies. CPU sparse down, GPU decode
+    /// and prompt products then share one layout across RAM and cards.
     bool sparse_down = false;
 };
 
@@ -722,7 +722,7 @@ private:
     int route_tail_skip_ = 0;
     float route_prior_ = 0.0f;
     bool sparse_down_ = false;
-    void init_sparse_down();
+    bool init_sparse_down(std::string& err);
     bool open_route(std::string& err);
     void open_fetch_scratch(bool after_reclaim = false);
     void close_fetch_scratch();

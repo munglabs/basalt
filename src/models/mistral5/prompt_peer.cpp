@@ -149,6 +149,7 @@ bool PromptPeer::open(const Mistral5Model& m, std::string& err) {
     n_layers_ = std::max(1, (int) m.pack().experts.size());
     core::ExpertTier* tier = m.tier();
     if (!tier) return true;
+    colmajor_down_ = tier->sparse_down();
     const auto& tpeers = tier->peers();
     if (tpeers.empty() || tier->peer_homes() <= 0) return true;
 
@@ -423,7 +424,7 @@ bool PromptPeer::run_layer(int layer, int card, int rows, const uint8_t* owner, 
         }
         mx::quantize_tokens(p.lat, n, LT, LT, p.act, p.stream);
         expert_products(g_, p.bufs, p.up_tab + (size_t) layer * NE, p.dn_tab + (size_t) layer * NE, p.act, n, p.ids, n,
-                        (int64_t) n * k, p.out, p.stream, true);
+                        (int64_t) n * k, p.out, p.stream, true, colmajor_down_);
         int32_t bounds_last = 0;
         if (cudaMemcpyAsync(&bounds_last, p.bufs.bounds + NE, sizeof(int32_t), cudaMemcpyDeviceToHost, p.stream) != cudaSuccess ||
             cudaMemcpyAsync(dst_h_[buf], p.bufs.dst, (size_t) count * sizeof(int32_t), cudaMemcpyDeviceToHost, p.stream) !=
