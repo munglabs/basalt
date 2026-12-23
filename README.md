@@ -21,7 +21,7 @@ Installing a release for the first time? Follow the [step-by-step installation g
 
 ## Munglabs fork
 
-This repository is the **Munglabs fork** of upstream [jesdga95/basalt](https://github.com/jesdga95/basalt). The fork's integration branch is [`main_munglabs`](https://github.com/munglabs/basalt/tree/main_munglabs); it merges upstream (last merged at `c2a654664`) and keeps every upstream model and API while carrying the changes Munglabs needs for its own multi-GPU inference deployments. The patch is mostly about reliable image inference and expert loading on Munglabs hardware, not a replacement inference stack.
+This repository is the **Munglabs fork** of upstream [jesdga95/basalt](https://github.com/jesdga95/basalt). The fork's integration branch is [`main_munglabs`](https://github.com/munglabs/basalt/tree/main_munglabs); it integrates upstream (last synced at [`84e630e1e`](https://github.com/jesdga95/basalt/commit/84e630e1eb6a96672ff3460bb9e5534ee17ac284)) and keeps every upstream model and API while carrying the changes Munglabs needs for its own multi-GPU inference deployments. The patch is mostly about reliable image inference and expert loading on Munglabs hardware, not a replacement inference stack.
 
 ### What the fork adds on top of upstream
 
@@ -87,7 +87,7 @@ The preset builds with Ninja on Linux and with Visual Studio on Windows, so no D
 some models only, the tests, or a generator of your own: [building](docs/building.md).
 
 Then check the machine. `basalt doctor` names each missing piece (driver, GPU, cuBLAS, Python packages) in one line with
-its fix, and `basalt serve` runs the same checks before it starts. The Windows archive needs the CUDA 13 cuBLAS DLLs at
+its fix, and warns when FFmpeg is missing for video; `basalt serve` runs the same checks before it starts. The Windows archive needs the CUDA 13 cuBLAS DLLs at
 run time: download a CUDA 13 `libcublas` zip from NVIDIA's redist folder
 (`https://developer.download.nvidia.com/compute/cuda/redist/libcublas/windows-x86_64/`, or `windows-arm64/` on Arm64)
 and copy `bin\x64\cublas64_13.dll` and `bin\x64\cublasLt64_13.dll` (`bin\arm64\` on Arm64) beside `basalt.exe` (or put
