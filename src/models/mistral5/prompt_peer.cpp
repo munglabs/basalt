@@ -343,27 +343,30 @@ bool PromptPeer::sync_tables(core::ExpertTier& tier, const std::vector<std::vect
         err = "the prompt has more MoE layers than the second card's expert tables";
         return false;
     }
-    std::vector<unsigned long long> up((size_t) layers * NE), dn((size_t) layers * NE);
-    for (int l = 0; l < layers; ++l) {
-        for (int e = 0; e < NE; ++e) {
-            if ((size_t) e >= owner[(size_t) l].size() || !owner[(size_t) l][(size_t) e]) continue;
-            const core::ExpertTier::Source src = tier.locate(l, e);
-            if (!src.peer) continue;
-            up[(size_t) l * NE + e] = (unsigned long long) (uintptr_t) src.peer;
-            dn[(size_t) l * NE + e] = (unsigned long long) (uintptr_t) (src.peer + L.down_off);
-        }
-    }
+    std::vector<unsigned long long> up(NE), dn(NE);
     for (size_t c = 0; c < peers_.size(); ++c) {
-        if (!peers_[c] || !peers_[c]->ok) continue;
-        // Only upload the layers this card actually owns; the others stay zeroed.
+        if (!active((int) c)) continue;
         for (int l = 0; l < layers; ++l) {
-            if (tier.peer_card_index(l) != (int) c) continue;
+            const auto& row = owner[(size_t) l];
+            if (std::find(row.begin(), row.end(), c + 1) == row.end()) continue;
+            std::fill(up.begin(), up.end(), 0);
+            std::fill(dn.begin(), dn.end(), 0);
+            for (int e = 0; e < NE; ++e) {
+                if ((size_t) e >= row.size() || row[(size_t) e] != c + 1) continue;
+                const auto src = tier.locate(l, e);
+                if (!src.peer || tier.home_card(l, e) != (int) c) {
+                    err = "prompt expert has no matching peer home";
+                    return false;
+                }
+                up[e] = (unsigned long long) (uintptr_t) src.peer;
+                dn[e] = (unsigned long long) (uintptr_t) (src.peer + L.down_off);
+            }
             DeviceGuard guard;
             if (cudaSetDevice(peers_[c]->device) != cudaSuccess ||
-                cudaMemcpyAsync(peers_[c]->up_tab + (size_t) l * NE, up.data() + (size_t) l * NE,
+                cudaMemcpyAsync(peers_[c]->up_tab + (size_t) l * NE, up.data(),
                                 (size_t) NE * sizeof(unsigned long long), cudaMemcpyHostToDevice, peers_[c]->stream) !=
                     cudaSuccess ||
-                cudaMemcpyAsync(peers_[c]->dn_tab + (size_t) l * NE, dn.data() + (size_t) l * NE,
+                cudaMemcpyAsync(peers_[c]->dn_tab + (size_t) l * NE, dn.data(),
                                 (size_t) NE * sizeof(unsigned long long), cudaMemcpyHostToDevice, peers_[c]->stream) !=
                     cudaSuccess ||
                 cudaStreamSynchronize(peers_[c]->stream) != cudaSuccess) {
@@ -398,9 +401,8 @@ bool PromptPeer::run_layer(int layer, int card, int rows, const uint8_t* owner, 
         int count = 0;
         for (int i = 0; i < n * k; ++i) {
             const int32_t e = ids_h_[(size_t) r0 * k + i];
-            const bool peer = e >= 0 && e < NE && owner[e] != 0;
-            ids_tile_h_[i] = peer ? e : -1;
-            count += peer ? 1 : 0;
+            ids_tile_h_[i] = peer_prompt_id(e, NE, owner, card);
+            count += ids_tile_h_[i] >= 0;
         }
         if (count <= 0) continue;
         const int buf = seq++ & 1;
@@ -423,7 +425,7 @@ bool PromptPeer::run_layer(int layer, int card, int rows, const uint8_t* owner, 
         }
         mx::quantize_tokens(p.lat, n, LT, LT, p.act, p.stream);
         expert_products(g_, p.bufs, p.up_tab + (size_t) layer * NE, p.dn_tab + (size_t) layer * NE, p.act, n, p.ids, n,
-                        (int64_t) n * k, p.out, p.stream, true);
+                        (int64_t) n * k, p.out, p.stream, false, false, nullptr, true);
         int32_t bounds_last = 0;
         if (cudaMemcpyAsync(&bounds_last, p.bufs.bounds + NE, sizeof(int32_t), cudaMemcpyDeviceToHost, p.stream) != cudaSuccess ||
             cudaMemcpyAsync(dst_h_[buf], p.bufs.dst, (size_t) count * sizeof(int32_t), cudaMemcpyDeviceToHost, p.stream) !=
