@@ -44,6 +44,7 @@ FIXTURE = r'''
 #include "basalt/log.hpp"
 #include "basalt/core/expert_file_trace.hpp"
 using namespace basalt::core;
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -71,7 +72,7 @@ bool pread_all(int, uint8_t* dst, uint64_t n, uint64_t) {
     return true;
 }
 std::atomic<int> advice_calls{0};
-void advise_willneed(const void*, uint64_t) { advice_calls.fetch_add(1); }
+void advise_willneed(const void* const*, const uint64_t*, size_t n) { advice_calls.fetch_add((int) n); }
 }
 struct FileExpertSource {
     struct AdviseWorker;

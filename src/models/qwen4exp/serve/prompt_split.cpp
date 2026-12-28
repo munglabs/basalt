@@ -6,6 +6,8 @@
 #include "slot_read.hpp"
 #include <cstdlib>
 
+#include <future>
+
 namespace basalt::models::qwen4exp::serve {
 
 bool PromptRead::split_backed(int64_t end, int64_t chunk, int stages, const std::vector<int>& cuts) {

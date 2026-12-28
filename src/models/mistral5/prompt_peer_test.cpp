@@ -38,6 +38,18 @@ int main() {
     int32_t only_peer[] = {0, 0, 0, 0, 0, 0};
     split_prompt_ids(ids, owner, rows, k, nullptr, only_peer);
     bad |= check(only_peer[0] == -1 && only_peer[1] == 1 && only_peer[5] == -1, "only the peer share is written");
+    // Two peers share this layer. Each valid choice must appear exactly once.
+    const uint8_t split[] = {0, 1, 0, 2, 0};
+    split_prompt_ids(ids, split, rows, k, main_ids, nullptr);
+    using basalt::models::mistral5::peer_prompt_id;
+    for (int i = 0; i < rows * k; ++i) {
+        const auto a = peer_prompt_id(ids[i], 5, split, 0);
+        const auto b = peer_prompt_id(ids[i], 5, split, 1);
+        bad |= check(main_ids[i] == want_main[i], "main excludes both peer shares");
+        bad |= check(a == (ids[i] == 1 ? 1 : -1) && b == (ids[i] == 3 ? 3 : -1), "only the owning peer receives a pair");
+        bad |= check((a >= 0) + (b >= 0) + (main_ids[i] >= 0) == (ids[i] >= 0), "one destination per valid choice");
+    }
+    bad |= check(peer_prompt_id(5, 5, split, 0) == -1, "an out-of-range choice is ignored");
     // No owner: everything stays on the main card.
     const uint8_t none[] = {0, 0, 0, 0, 0};
     split_prompt_ids(ids, none, rows, k, main_ids, peer_ids);

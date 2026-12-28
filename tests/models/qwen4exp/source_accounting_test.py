@@ -101,8 +101,8 @@ with tempfile.TemporaryDirectory(prefix="basalt-source-accounting-") as tmp:
     cpp = Path(tmp) / "test.cpp"
     exe = Path(tmp) / ("test.exe" if os.name == "nt" else "test")
     cpp.write_text(fixture)
-    flags = (["/std:c++17", "/W4", "/WX", "/EHsc", "/I" + str(ROOT / "include"), str(cpp), "/Fe:" + str(exe)]
-             if args.msvc else ["-std=c++17", "-Wall", "-Wextra", "-Werror", "-I", str(ROOT / "include"), str(cpp), "-o", str(exe)])
+    flags = (["/std:c++17", "/W4", "/WX", "/EHsc", "/I" + str(ROOT / "include"), str(cpp), str(ROOT / "src/platform/log.cpp"), "/Fe:" + str(exe)]
+             if args.msvc else ["-std=c++17", "-Wall", "-Wextra", "-Werror", "-I", str(ROOT / "include"), str(cpp), str(ROOT / "src/platform/log.cpp"), "-o", str(exe)])
     subprocess.run([args.cxx, *flags], check=True, cwd=tmp)
     for mode in (0, 1, 2):
         run = subprocess.run([str(exe), str(mode)], check=True, capture_output=True, text=True)
