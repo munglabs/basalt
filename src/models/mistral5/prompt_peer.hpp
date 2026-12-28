@@ -1,6 +1,6 @@
 // src/models/mistral5/prompt_peer.hpp - the routed experts' prompt rows on the second cards (--gpu-mode peer).
 //
-// A peer holds a block of layers' experts; for a prompt chunk it computes the pairs whose expert it holds, with the same
+// Multiple peers can share a layer. Each computes only the prompt pairs assigned to its own experts, with the same
 // W4A8 MXFP8 products as the main card, and returns its pair rows. The main card still routes, combines and runs all dense
 // blocks and state; it computes the pairs whose expert it holds (or stages RAM/file experts as before).
 #pragma once
@@ -21,6 +21,11 @@ class ExpertTier;
 namespace basalt::models::mistral5 {
 
 class Mistral5Model;
+
+/// A peer tile receives only experts resident on that card, never another peer's addresses.
+inline int32_t peer_prompt_id(int32_t e, int experts, const uint8_t* owner, int card) {
+    return e >= 0 && e < experts && owner[e] == card + 1 ? e : -1;
+}
 
 /// Split one layer's choices [rows][k]: pairs whose expert is owned by the peer go to `peer_ids`, the others to
 /// `main_ids`; a pair that belongs to neither side is written as -1. Missing (`nullptr`) arrays are skipped.
@@ -55,7 +60,7 @@ public:
     bool copy_inputs(const float* lat, int32_t* ids_dev, int rows, cudaStream_t st, std::string& err);
     bool upload_main_ids(int32_t* ids_dev, int rows, const uint8_t* owner, cudaStream_t st, std::string& err);
 
-    /// Uploads each active peer's expert blob tables for `owner` [layer][expert] (1 = that peer computes the expert).
+    /// Uploads each active peer's expert blob tables for `owner` [layer][expert] (0 = main, otherwise peer index + 1).
     bool sync_tables(core::ExpertTier& tier, const std::vector<std::vector<uint8_t>>& owner, std::string& err);
 
     /// Runs `layer`'s peer share over the rows copied by copy_inputs(), scattering the resulting pair rows into `out`

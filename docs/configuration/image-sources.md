@@ -12,9 +12,10 @@ from this machine. A [document](documents.md) named by URL or path follows the s
 Limits for every source: 32 MiB and 64 megapixels per image, 60 s per read, regular files only, 1 GiB of files per request.
 Videos follow the same rules, with 1 GiB per video and per request.
 
-**Earlier pictures:** a picture from the last user message on, which the model has not replied after, is refused when it cannot be read.
-An earlier one that no longer reads (a file gone, a link expired, bytes the encoder refuses) becomes `[image omitted: it could not be
-read]` in the prompt, with a warning in the log, so the conversation goes on. A source the policy below refuses is refused in any turn.
+**Earlier pictures and videos:** one from the last user message on, which the model has not replied after, is refused when it cannot be
+read. An earlier one that does not read (a file gone, a link expired, bytes the encoder refuses) becomes `[image omitted: it could not
+be read]` or `[video omitted: it could not be read]` in the prompt, with a warning in the log, so the conversation goes on. A source the
+policy below refuses is refused in any turn.
 
 `--max-image-pixels N` (or `"max-image-pixels": N` in the config's `server` block) caps the **final image canvas**
 for `qwen4exp` and `mistral5` models with vision enabled, on both dynamic and sidecar encoders. Other architectures are rejected.

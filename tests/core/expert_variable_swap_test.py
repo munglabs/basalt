@@ -40,6 +40,8 @@ using std::size_t;
 struct FileExpertSource {
     static constexpr uint64_t kNoComplement = ~uint64_t{0};
     bool complement_ready_ = true;
+    struct PrivateArena { bool valid() const { return false; } } complement_shared_;
+    uint64_t complement_bytes_ = 0;
     int64_t n_layers_ = 1, n_expert_ = 4;
     std::vector<uint64_t> sizes{4, 8, 4, 8}, layer_blob_bytes_{8};
     std::unordered_map<uint64_t, uint64_t> spare_cap_;
