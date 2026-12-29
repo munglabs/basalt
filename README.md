@@ -21,20 +21,27 @@ Installing a release for the first time? Follow the [step-by-step installation g
 
 ## Munglabs fork
 
-This repository is the **Munglabs fork** of upstream [jesdga95/basalt](https://github.com/jesdga95/basalt). The fork's integration branch is [`main_munglabs`](https://github.com/munglabs/basalt/tree/main_munglabs); it integrates upstream (last synced at [`84e630e1e`](https://github.com/jesdga95/basalt/commit/84e630e1eb6a96672ff3460bb9e5534ee17ac284)) and keeps every upstream model and API while carrying the changes Munglabs needs for its own multi-GPU inference deployments. The patch is mostly about reliable image inference and expert loading on Munglabs hardware, not a replacement inference stack.
+The integration branch is [`main_munglabs`](https://github.com/munglabs/basalt/tree/main_munglabs). This comparison uses
+[upstream `f3f0a0d9d`](https://github.com/jesdga95/basalt/commit/f3f0a0d9d9c66c4a6e4624ee295224ef11b15c42),
+which includes [v0.12.0](https://github.com/jesdga95/basalt/releases/tag/v0.12.0). Peer mode itself is an upstream feature.
+The main difference is where prompt computation happens.
 
 ### What the fork adds on top of upstream
 
-| Area | `main_munglabs` (fork) | Upstream at the fork's merge base |
+| Area | Upstream | Munglabs fork |
 |---|---|---|
-| Qwen4 image canvas limits | Opt-in per-model `--image-canvas-max-edge N` / `--image-canvas-max-pixels N` flags and server `max-image-edge` / `max-image-pixels` keys, routed through both the dynamic engine encoder and the sidecar with rejection outside Qwen4. | Has model-specific image preprocessing geometry, but not these two per-model controls and their routing/rejection tests. |
-| Qwen4 image prefill across peer GPUs | Automatic peer image prefill with per-stage M-RoPE position tables, guarded cache loans/cleanup, split fallback when the image path is not safe, and extra M-RoPE validation (uniform pad tokens, table bounds). | Has upstream image prefill and its own M-RoPE handling, but not the fork's guarded peer image path. |
-| Mistral 5 peer prompt rows | With `--gpu-mode peer`, each peer computes its resident experts' share of a prompt chunk on the card using the MXFP8 prompt products (2,048-row tiles), falling back to main-card staging if the kernels, room, or host staging are unavailable. On three RTX 5060 Ti cards, ~8K/16K/32K prompt reads rose from 1,003→2,027, 1,929→2,739, and 2,065→2,939 tok/s, with the same reply and token choices; 100K/150K needle checks passed. | At the fork's merge base, Mistral 5 peer prompt experts are staged on the main card; no peer prompt-row path. |
-| Mistral 5 image canvas caps | Honors `--max-image-edge` / `--max-image-pixels` and server `max-image-edge` / `max-image-pixels`. Edge limits round down to 28-pixel cells (1,024 → 36 cells / 1,008 px a side) while preserving aspect ratio; the default 1,540-pixel geometry is unchanged. A 2048×1024 test image dropped from 1,597 to 695 prompt tokens with the same answer. | Fixed 1,540-pixel Mistral 5 image geometry; no shared canvas-cap controls for Mistral 5. |
-| Expert-source safety and diagnostics | Variable-sized expert swaps, transactional batch exchange staging, fail-closed DMA/peer-eviction teardown, file-backed expert fallback/eviction handling, and expert-file trace/accounting diagnostics. | Upstream baseline without the fork's trace/accounting and fail-stop changes. |
-| Tests and docs | Fork regression tests for the paths above and notes in [image sources](docs/configuration/image-sources.md), [serving architecture](docs/architecture/serving.md), and [Mistral 5](docs/models/mistral5.md). | Upstream test suite and docs. |
+| [Mistral 5 Nano prefill](docs/models/mistral5.md) | Stages off-card expert weights on the main GPU for prompt passes. | In `--gpu-mode peer`, eligible peers compute their resident experts in tiles of up to 2,048 rows. The main GPU retains routing, dense layers, KV and recurrent state. |
+| [Qwen4 image prefill](docs/configuration/gpus.md) | Supports image input and position encoding. | Adds guarded peer image prefill with per-stage M-RoPE position tables, cache-loan cleanup and fallback when splitting is unsafe. |
+| [Qwen4 and Mistral 5 image limits](docs/configuration/image-sources.md) | Uses model-specific image geometry without these overrides. | Adds optional server keys `max-image-edge` and `max-image-pixels` and engine flags `--image-canvas-max-edge` and `--image-canvas-max-pixels`. Omit them for model defaults. Video is unchanged. |
+| [Expert storage and movement](docs/architecture/serving.md) | Supports multiple expert storage tiers. | Adds file-access tracing and accounting, variable-sized expert swaps and checks for failed transfers during eviction and teardown. |
 
-The fork keeps all upstream model adapters and serving protocols. The changes above are the Munglabs inference additions that must be preserved when merging upstream into `main_munglabs`. See [image sources](docs/configuration/image-sources.md) and [Mistral 5](docs/models/mistral5.md) for the exact image-cap semantics and validation notes.
+**Mistral peer prefill V2** sends the main GPU's existing MXFP8 activation codes and block scales to peers instead of
+quantizing the same rows again. Each peer can stage FP32 results in its own pinned host buffer while the main GPU puts
+results back in their routed positions. A peer without a private buffer uses shared staging; a peer without compatible
+kernels or enough memory falls back to weight staging. V2 does not skip experts or change decode precision.
+
+**Switching back to upstream?** Remove the fork-only image limits from your configuration first. Upstream rejects
+unknown server keys even for text-only requests.
 
 ## Requirements
 
