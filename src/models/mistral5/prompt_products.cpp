@@ -134,7 +134,7 @@ void PromptPath::route(const uint16_t* x_hi, const uint16_t* x_lo, int rows, con
     // stage the first layer alongside their execution and the router's products.
     if (first_pending_) {
         std::string err;
-        if (!issue(0, rows, err)) throw std::runtime_error(err);
+        if (!issue(0, rows, st, err)) throw std::runtime_error(err);
         first_pending_ = false;
     }
     gemm_xb(lat_down, g.n_latent, E, x_hi, rows, lat, g.n_latent, false, st);
@@ -225,7 +225,7 @@ void PromptPath::experts(int l, const float* lat, int32_t* ids, int rows, float*
         // Let the first sort and products launch before another transfer can block their first use.
         if (l + 1 < g.n_moe) {
             std::string err;
-            if (!issue(l + 1, rows, err)) throw std::runtime_error(err);
+            if (!issue(l + 1, rows, st, err)) throw std::runtime_error(err);
         }
     }
 }
