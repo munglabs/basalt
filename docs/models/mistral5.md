@@ -122,9 +122,9 @@ If the startup log shows expert homes on the main card and long prompts fall bac
 - **Experts in the file:** on one card with its own memory, the window that needs such an expert reads it into RAM, in
   place of the expert of that layer the CPU was asked for longest ago. A layer's reads run side by side while the CPU pool
   computes its experts already in RAM; each late one is computed as it lands. If a read fails, the request ends with an
-  error. On Linux the reads go around the OS file cache, so RAM serves better as the expert tier's
-  (`--resident-budget-gib`) than as file cache. A start with the free RAM to keep the whole file cached computes these
-  experts from there instead.
+  error. On Linux these reads go around the OS file cache, unless `--resident-budget-gib` leaves enough free RAM to cache
+  every expert left in the file. A start with the free RAM to keep the whole file
+  cached computes these experts from there instead.
 - **Prompt:** a chunk reads every expert on the card. Each layer's off-card experts are copied to staging on the card
   two layers ahead of the products. Experts on a second card travel directly when peer access and a test copy succeed,
   otherwise through a page-locked host buffer. When direct peer copies are active, staging uses `cudaMalloc` memory outside
@@ -327,7 +327,10 @@ The 5060 Ti alone (`--gpu 1`, same flags) decodes 87 / 86 / 87 tok/s without the
 16K prompt at 5,627 tok/s.
 
 The prompt path assigns each routed pair to its expert's current home, keeping available main-card copies local.
-When peers share a layer, they process their own compact tiles in turn through shared host staging, then scatter results
-back into the original pair positions. This differs from the concurrent peer exchange during direct decode. For diagnostics,
+Peers reuse the main card's MXFP8 activation codes and block scales, slicing both planes by tile instead of quantizing
+another copy of the floating-point inputs. They can process a layer concurrently, each staging compact products in its
+own pinned host buffer while the main card
+scatters them into disjoint pair positions. The next tile can compute during scatter, but waits before reusing that buffer.
+A peer without private staging uses the shared synchronous path. Direct decode exchange is unchanged. For diagnostics,
 the log reports `prompt rows: N of M second cards compute their own prompt expert rows` at start and
 `prompt path: N of M layers read their second-card experts on the card` on a read.
