@@ -327,7 +327,10 @@ The 5060 Ti alone (`--gpu 1`, same flags) decodes 87 / 86 / 87 tok/s without the
 16K prompt at 5,627 tok/s.
 
 The prompt path assigns each routed pair to its expert's current home, keeping available main-card copies local.
-When peers share a layer, they process their own compact tiles in turn through shared host staging, then scatter results
-back into the original pair positions. This differs from the concurrent peer exchange during direct decode. For diagnostics,
+Peers reuse the main card's MXFP8 activation codes and block scales, slicing both planes by tile instead of quantizing
+another copy of the floating-point inputs. They can process a layer concurrently, each staging compact products in its
+own pinned host buffer while the main card
+scatters them into disjoint pair positions. The next tile can compute during scatter, but waits before reusing that buffer.
+A peer without private staging uses the shared synchronous path. Direct decode exchange is unchanged. For diagnostics,
 the log reports `prompt rows: N of M second cards compute their own prompt expert rows` at start and
 `prompt path: N of M layers read their second-card experts on the card` on a read.

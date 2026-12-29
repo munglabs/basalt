@@ -204,7 +204,7 @@ void PromptPath::experts(int l, const float* lat, int32_t* ids, int rows, float*
     const bool peer_layer = peer_prompt_ && l < (int) peer_layer_active_.size() && peer_layer_active_[(size_t) l];
     if (peer_layer) {
         std::string perr;
-        if (!peer_prompt_->copy_inputs(lat, ids, rows, st, perr) ||
+        if (!peer_prompt_->copy_inputs(route_act_, ids, rows, st, perr) ||
             !peer_prompt_->upload_main_ids(ids, rows, peer_owner_[(size_t) l].data(), st, perr))
             throw std::runtime_error(perr);
     }
@@ -216,11 +216,7 @@ void PromptPath::experts(int l, const float* lat, int32_t* ids, int rows, float*
     if (peer_layer) {
         std::string perr;
         const auto& owners = peer_owner_[(size_t) l];
-        for (size_t c = 0; c < m_.tier()->peers().size(); ++c) {
-            if (std::find(owners.begin(), owners.end(), c + 1) == owners.end()) continue;
-            if (!peer_prompt_->run_layer(l, (int) c, rows, owners.data(), out, st, perr))
-                throw std::runtime_error(perr);
-        }
+        if (!peer_prompt_->run_peers(l, rows, owners, out, st, perr)) throw std::runtime_error(perr);
     }
     if (l == 0) pass_rows_ += rows;
     if (staging_ && !hold_ && l + 1 == g.n_moe && pass_timed_ && cudaEventRecord(pass_ev_[1], st) == cudaSuccess) timed_rows_ = pass_rows_;

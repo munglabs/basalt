@@ -32,7 +32,7 @@ uint64_t align_up(uint64_t n) { return (n + kAlign - 1) / kAlign * kAlign; }
 
 struct TileLayout {
     int rows = 0;
-    uint64_t lat = 0, ids = 0, act = 0, sort = 0, bounds = 0, blk = 0, tok = 0, dst = 0, xq = 0, out = 0;
+    uint64_t ids = 0, act = 0, sort = 0, bounds = 0, blk = 0, tok = 0, dst = 0, xq = 0, out = 0;
     uint64_t up_tab = 0, dn_tab = 0, total = 0;
 };
 
@@ -48,7 +48,6 @@ TileLayout tile_layout(const Geometry& g, int rows, int layers) {
         at += n;
         return off;
     };
-    l.lat = take((uint64_t) rows * LT * sizeof(float));
     l.ids = take((uint64_t) pairs * sizeof(int32_t));
     l.act = take(mx::act_bytes(rows, LT));
     l.sort = take(bk::moe_sort_scratch((int) pairs, NE));
@@ -85,6 +84,16 @@ void split_prompt_ids(const int32_t* ids, const uint8_t* owner, int rows, int k,
 }
 
 struct PromptPeer::Peer {
+    // One immutable upload slice per tile until all participating streams have joined.
+    int32_t* routes = nullptr;
+    static constexpr int kTiles = (kMaxPromptRows + kMinTileRows - 1) / kMinTileRows;
+    int32_t expected[kTiles] = {};
+    int pending = 0;
+    cudaEvent_t ready = nullptr, consumed = nullptr;
+    void* stage = nullptr;
+    float *values = nullptr, *mapped_values = nullptr;
+    int32_t *dest = nullptr, *mapped_dest = nullptr;
+    cudaStream_t pull = nullptr;
     int index = -1;
     int device = -1;
     int rows = 0;
@@ -92,7 +101,6 @@ struct PromptPeer::Peer {
     cudaStream_t stream = nullptr;
     uint8_t* mem = nullptr;
     uint64_t bytes = 0;
-    float* lat = nullptr;
     int32_t* ids = nullptr;
     void* act = nullptr;
     void* sort = nullptr;
@@ -133,8 +141,13 @@ void PromptPeer::close() {
     for (auto& p : peers_) {
         if (!p) continue;
         DeviceGuard guard;
+        if (p->pull) cudaStreamDestroy(p->pull);
+        if (p->consumed) cudaEventDestroy(p->consumed);
         if (p->device >= 0) cudaSetDevice(p->device);
+        if (p->ready) cudaEventDestroy(p->ready);
         if (p->stream) cudaStreamSynchronize(p->stream);
+        if (p->routes) cudaFreeHost(p->routes);
+        if (p->stage) cudaFreeHost(p->stage);
         if (p->mem) cudaFree(p->mem);
         if (p->stream) cudaStreamDestroy(p->stream);
         p.reset();
@@ -200,7 +213,6 @@ bool PromptPeer::open(const Mistral5Model& m, std::string& err) {
             p->lay = lay;
             p->bytes = lay.total;
             uint8_t* base = p->mem;
-            p->lat = reinterpret_cast<float*>(base + lay.lat);
             p->ids = reinterpret_cast<int32_t*>(base + lay.ids);
             p->act = base + lay.act;
             p->sort = base + lay.sort;
@@ -252,7 +264,7 @@ bool PromptPeer::open(const Mistral5Model& m, std::string& err) {
         return false;
     }
     const int k = g_.n_used, LT = g_.n_latent;
-    const size_t lat_bytes = (size_t) kMaxPromptRows * LT * sizeof(float);
+    const size_t lat_bytes = mx::act_bytes(kMaxPromptRows, LT);
     const size_t ids_bytes = (size_t) kMaxPromptRows * k * sizeof(int32_t);
     const size_t out_bytes = (size_t) max_tile * k * LT * sizeof(float);
     const size_t dst_bytes = (size_t) max_tile * k * sizeof(int32_t);
@@ -271,6 +283,33 @@ bool PromptPeer::open(const Mistral5Model& m, std::string& err) {
         close();
         basalt::log::warn("basalt mistral5", "prompt rows: cannot pin the host staging; the peers keep staging their experts");
         return true;
+    }
+    for (auto& p : peers_) {
+        if (!p || !p->ok) continue;
+        DeviceGuard guard;
+        if (cudaSetDevice(p->device) != cudaSuccess ||
+            cudaEventCreateWithFlags(&p->ready, cudaEventDisableTiming) != cudaSuccess ||
+            cudaSetDevice(main_device_) != cudaSuccess ||
+            cudaStreamCreateWithFlags(&p->pull, cudaStreamNonBlocking) != cudaSuccess ||
+            cudaEventCreateWithFlags(&p->consumed, cudaEventDisableTiming) != cudaSuccess) {
+            cudaGetLastError();
+            continue;
+        }
+        const size_t pairs = (size_t) p->rows * k;
+        const size_t bytes = pairs * (LT * sizeof(float) + sizeof(int32_t));
+        void* mapped = nullptr;
+        if (cudaHostAlloc(&p->stage, bytes, cudaHostAllocPortable | cudaHostAllocMapped) != cudaSuccess ||
+            cudaHostGetDevicePointer(&mapped, p->stage, 0) != cudaSuccess ||
+            cudaHostAlloc((void**) &p->routes, ids_bytes + Peer::kTiles * sizeof(int32_t), cudaHostAllocPortable) != cudaSuccess) {
+            cudaGetLastError();
+            p->routes = nullptr;
+            continue;
+        }
+        p->values = static_cast<float*>(p->stage);
+        p->mapped_values = static_cast<float*>(mapped);
+        p->dest = reinterpret_cast<int32_t*>(p->values + pairs * LT);
+        p->mapped_dest = reinterpret_cast<int32_t*>(p->mapped_values + pairs * LT);
+        basalt::log::info("basalt mistral5", "prompt rows: CUDA%d stages compact tiles asynchronously", p->device);
     }
     max_tile_ = max_tile;
     basalt::log::info("basalt mistral5", "prompt rows: %d of %zu second cards compute their own prompt expert rows",
@@ -299,14 +338,14 @@ uint64_t PromptPeer::device_bytes() const {
     return n;
 }
 
-bool PromptPeer::copy_inputs(const float* lat, int32_t* ids_dev, int rows, cudaStream_t st, std::string& err) {
+bool PromptPeer::copy_inputs(const void* planes, int32_t* ids_dev, int rows, cudaStream_t st, std::string& err) {
     if (rows <= 0) return true;
     if (rows > kMaxPromptRows) {
         err = "peer prompt rows past the chunk's host copy";
         return false;
     }
     const int k = g_.n_used, LT = g_.n_latent;
-    if (cudaMemcpyAsync(lat_h_, lat, (size_t) rows * LT * sizeof(float), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+    if (cudaMemcpyAsync(lat_h_, planes, mx::act_bytes(rows, LT), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
         cudaMemcpyAsync(ids_h_, ids_dev, (size_t) rows * k * sizeof(int32_t), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
         cudaStreamSynchronize(st) != cudaSuccess) {
         cudaGetLastError();
@@ -379,6 +418,37 @@ bool PromptPeer::sync_tables(core::ExpertTier& tier, const std::vector<std::vect
     return true;
 }
 
+bool PromptPeer::run_peers(int layer, int rows, const std::vector<uint8_t>& owners, float* out, cudaStream_t st,
+                           std::string& err) {
+    bool ok = true;
+    for (size_t c = 0; c < peers_.size(); ++c) {
+        if (std::find(owners.begin(), owners.end(), c + 1) == owners.end()) continue;
+        if (!run_layer(layer, (int) c, rows, owners.data(), out, st, err)) {
+            ok = false;
+            break;
+        }
+    }
+    // Join even on an enqueue failure: lat_h_ and the output belong to the next layer after return.
+    DeviceGuard guard;
+    for (auto& p : peers_) {
+        if (!p || !p->pending) continue;
+        const bool computed = cudaSetDevice(p->device) == cudaSuccess && cudaStreamSynchronize(p->stream) == cudaSuccess;
+        const bool copied = cudaSetDevice(main_device_) == cudaSuccess && cudaStreamSynchronize(p->pull) == cudaSuccess;
+        if (!computed || !copied) {
+            err = "staged peer prompt scatter failed";
+            ok = false;
+        } else if (ok) {
+            const int32_t* counts = p->routes + (size_t) kMaxPromptRows * g_.n_used;
+            if (!std::equal(counts, counts + p->pending, p->expected)) {
+                err = "staged peer prompt sort count differs from split";
+                ok = false;
+            }
+        }
+        p->pending = 0;
+    }
+    return ok;
+}
+
 bool PromptPeer::run_layer(int layer, int card, int rows, const uint8_t* owner, float* out, cudaStream_t main_st,
                            std::string& err) {
     if (!active(card) || rows <= 0) return true;
@@ -398,16 +468,18 @@ bool PromptPeer::run_layer(int layer, int card, int rows, const uint8_t* owner, 
     int seq = 0;
     for (int r0 = 0; r0 < rows; r0 += p.rows) {
         const int n = std::min(p.rows, rows - r0);
+        int32_t* routes = p.routes ? p.routes + (size_t) r0 * k : ids_tile_h_;
         int count = 0;
         for (int i = 0; i < n * k; ++i) {
             const int32_t e = ids_h_[(size_t) r0 * k + i];
-            ids_tile_h_[i] = peer_prompt_id(e, NE, owner, card);
-            count += ids_tile_h_[i] >= 0;
+            routes[i] = peer_prompt_id(e, NE, owner, card);
+            count += routes[i] >= 0;
         }
         if (count <= 0) continue;
+        if (p.routes) p.expected[p.pending++] = count;
         const int buf = seq++ & 1;
         // Reuse of the mapped output buffer waits for its previous scatter to finish.
-        if (scat_live_[buf]) {
+        if (!p.routes && scat_live_[buf]) {
             if (cudaEventSynchronize(scat_ev_[buf]) != cudaSuccess) {
                 cudaGetLastError();
                 err = "the prompt scatter did not finish";
@@ -415,17 +487,45 @@ bool PromptPeer::run_layer(int layer, int card, int rows, const uint8_t* owner, 
             }
             scat_live_[buf] = false;
         }
-        if (cudaMemcpyAsync(p.lat, lat_h_ + (size_t) r0 * LT, (size_t) n * LT * sizeof(float), cudaMemcpyHostToDevice,
-                            p.stream) != cudaSuccess ||
-            cudaMemcpyAsync(p.ids, ids_tile_h_, (size_t) n * k * sizeof(int32_t), cudaMemcpyHostToDevice, p.stream) !=
+        // The main card already produced these MXFP8 rows. Preserve both planes byte for byte;
+        // scales follow all codes in the chunk on the host, but only n rows on the peer.
+        const size_t start = (size_t) r0 * LT, codes = (size_t) n * LT;
+        const auto* scales = lat_h_ + (size_t) rows * LT;
+        if (cudaMemcpyAsync(p.act, lat_h_ + start, codes, cudaMemcpyHostToDevice, p.stream) != cudaSuccess ||
+            cudaMemcpyAsync(static_cast<uint8_t*>(p.act) + codes, scales + start / 32, codes / 32,
+                            cudaMemcpyHostToDevice, p.stream) != cudaSuccess ||
+            cudaMemcpyAsync(p.ids, routes, (size_t) n * k * sizeof(int32_t), cudaMemcpyHostToDevice, p.stream) !=
                 cudaSuccess) {
             cudaGetLastError();
             err = "cannot send the prompt rows to the second card";
             return false;
         }
-        mx::quantize_tokens(p.lat, n, LT, LT, p.act, p.stream);
         expert_products(g_, p.bufs, p.up_tab + (size_t) layer * NE, p.dn_tab + (size_t) layer * NE, p.act, n, p.ids, n,
                         (int64_t) n * k, p.out, p.stream, false, false, nullptr, true);
+        if (p.routes) {
+            // Compute the next tile while the main card scatters its predecessor. Only the
+            // outbound DMA reuses the pinned buffer; different peers never share that buffer.
+            int32_t* counts = p.routes + (size_t) kMaxPromptRows * k;
+            if (cudaMemcpyAsync(counts + p.pending - 1, p.bufs.bounds + NE, sizeof(int32_t),
+                                cudaMemcpyDeviceToHost, p.stream) != cudaSuccess) {
+                err = "cannot read the peer prompt sort count";
+                return false;
+            }
+            if ((p.pending > 1 && cudaStreamWaitEvent(p.stream, p.consumed, 0) != cudaSuccess) ||
+                cudaMemcpyAsync(p.dest, p.bufs.dst, (size_t) count * sizeof(int32_t), cudaMemcpyDeviceToHost, p.stream) != cudaSuccess ||
+                cudaMemcpyAsync(p.values, p.out, (size_t) count * LT * sizeof(float), cudaMemcpyDeviceToHost, p.stream) != cudaSuccess ||
+                cudaEventRecord(p.ready, p.stream) != cudaSuccess || cudaSetDevice(main_device_) != cudaSuccess ||
+                cudaStreamWaitEvent(p.pull, p.ready, 0) != cudaSuccess) {
+                err = "cannot wait for the peer prompt tile";
+                return false;
+            }
+            bk::scatter_rows_f32(p.mapped_values, out + (size_t) r0 * k * LT, p.mapped_dest, count, LT, p.pull, nullptr);
+            if (cudaEventRecord(p.consumed, p.pull) != cudaSuccess || cudaSetDevice(p.device) != cudaSuccess) {
+                err = "cannot release the peer prompt tile";
+                return false;
+            }
+            continue;
+        }
         int32_t bounds_last = 0;
         if (cudaMemcpyAsync(&bounds_last, p.bufs.bounds + NE, sizeof(int32_t), cudaMemcpyDeviceToHost, p.stream) != cudaSuccess ||
             cudaMemcpyAsync(dst_h_[buf], p.bufs.dst, (size_t) count * sizeof(int32_t), cudaMemcpyDeviceToHost, p.stream) !=

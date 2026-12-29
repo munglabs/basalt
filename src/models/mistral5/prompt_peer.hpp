@@ -55,20 +55,22 @@ public:
     uint64_t device_bytes() const;
     void close();
 
-    /// Synchronizes `st`, copies the layer's latent rows [rows][n_latent] and choices [rows][k] to the host, and writes
+    /// Synchronizes `st`, copies the layer's MXFP8 codes and block scales and choices [rows][k] to the host, and writes
     /// the main card's share of built_ids to `ids_dev` on `st`.
-    bool copy_inputs(const float* lat, int32_t* ids_dev, int rows, cudaStream_t st, std::string& err);
+    bool copy_inputs(const void* planes, int32_t* ids_dev, int rows, cudaStream_t st, std::string& err);
     bool upload_main_ids(int32_t* ids_dev, int rows, const uint8_t* owner, cudaStream_t st, std::string& err);
 
     /// Uploads each active peer's expert blob tables for `owner` [layer][expert] (0 = main, otherwise peer index + 1).
     bool sync_tables(core::ExpertTier& tier, const std::vector<std::vector<uint8_t>>& owner, std::string& err);
 
-    /// Runs `layer`'s peer share over the rows copied by copy_inputs(), scattering the resulting pair rows into `out`
-    /// on the main card. The scatter runs on a stream of its own; `main_st` waits for it before returning.
-    bool run_layer(int layer, int card, int rows, const uint8_t* owner, float* out, cudaStream_t main_st,
+    /// Join all staged scatters before the main card combines the expert pairs.
+    bool run_peers(int layer, int rows, const std::vector<uint8_t>& owners, float* out, cudaStream_t st,
                    std::string& err);
 
 private:
+    bool run_layer(int layer, int card, int rows, const uint8_t* owner, float* out, cudaStream_t main_st,
+                   std::string& err);
+
     struct Peer;
 
     int main_device_ = -1;
@@ -83,7 +85,7 @@ private:
     int32_t* dst_h_[2] = {};
     float* out_map_[2] = {};
     int32_t* dst_map_[2] = {};
-    float* lat_h_ = nullptr;
+    uint8_t* lat_h_ = nullptr;
     int32_t* ids_h_ = nullptr;
     int32_t* ids_main_h_ = nullptr;
     int32_t* ids_tile_h_ = nullptr;
